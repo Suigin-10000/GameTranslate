@@ -2,7 +2,15 @@
 
 ゲーム画面の英語を自動で読み取り、日本語に翻訳するWindowsアプリです。翻訳はPC内で行います。
 
-**[Windows版をダウンロード](https://github.com/Suigin-10000/GameTranslate/releases)** · **[画像付きの使い方](docs/USER-GUIDE.md)**
+## リリース
+
+最新テスト版は **v0.1.1** です。
+
+- **[Windows版ZIPをダウンロード](https://github.com/Suigin-10000/GameTranslate/releases/download/v0.1.1/GameTranslate-GitHub-Windows-x64-v0.1.1.zip)**
+- [v0.1.1のリリースページ](https://github.com/Suigin-10000/GameTranslate/releases/tag/v0.1.1)で変更内容を確認
+- [過去のリリース一覧](https://github.com/Suigin-10000/GameTranslate/releases)
+
+ダウンロード後は、ZIPを展開して初回だけ `Setup.cmd` を実行します。[画像付きの使い方](docs/USER-GUIDE.md)
 
 ![ゲーム翻訳の操作例。ゲーム画面の英語を右側のパネルに日本語で表示。](docs/images/translation-panel.png)
 
