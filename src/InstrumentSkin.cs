@@ -267,6 +267,127 @@ internal sealed class TranslationBadge : Control
     }
 }
 
+internal sealed class SetupStatusPanel : Panel
+{
+    private static readonly string[] Steps = { "Python環境", "読み取り・翻訳", "AI実行ライブラリ", "動作確認" };
+    private readonly Button retry = new Button();
+    private readonly Font title = new Font("Yu Gothic UI", 21, FontStyle.Bold, GraphicsUnit.Pixel);
+    private readonly Font body = new Font("Yu Gothic UI", 13, FontStyle.Regular, GraphicsUnit.Pixel);
+    private int step;
+    private string detail = String.Empty;
+    private bool hasError;
+    internal event EventHandler RetryRequested;
+
+    internal SetupStatusPanel()
+    {
+        DoubleBuffered = true;
+        ResizeRedraw = true;
+        Dock = DockStyle.Fill;
+        BackColor = InstrumentSkin.Dark;
+        ForeColor = InstrumentSkin.Phosphor;
+        AccessibleName = "初回セットアップ";
+        retry.Text = "再試行";
+        retry.Font = body;
+        retry.Size = new Size(92, 28);
+        retry.FlatStyle = FlatStyle.Flat;
+        retry.FlatAppearance.BorderColor = InstrumentSkin.Edge;
+        retry.BackColor = Color.FromArgb(25, 55, 33);
+        retry.ForeColor = ForeColor;
+        retry.Click += delegate { if (RetryRequested != null) RetryRequested(this, EventArgs.Empty); };
+        retry.Visible = false;
+        Controls.Add(retry);
+        Visible = false;
+    }
+
+    internal void ShowProgress(int currentStep, string message)
+    {
+        Apply(currentStep, message, false);
+    }
+
+    internal void ShowError(string message)
+    {
+        Apply(step, message, true);
+    }
+
+    private void Apply(int currentStep, string message, bool error)
+    {
+        if (Visible && step == currentStep && detail == message && hasError == error) return;
+        step = currentStep;
+        detail = message;
+        hasError = error;
+        AccessibleDescription = message;
+        PositionRetry();
+        retry.Visible = error;
+        Visible = true;
+        Invalidate();
+    }
+
+    private Rectangle StatusBounds()
+    {
+        int width = Math.Min(490, Math.Max(1, ClientSize.Width - 24));
+        int height = hasError ? 208 : 174;
+        return new Rectangle((ClientSize.Width - width) / 2, Math.Max(5, (ClientSize.Height - height) / 2),
+                             width, height);
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (retry == null) return;
+        PositionRetry();
+    }
+
+    private void PositionRetry()
+    {
+        Rectangle box = StatusBounds();
+        retry.Location = new Point(box.Left + 18, box.Top + 160);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        Rectangle box = StatusBounds();
+        if (box.Width < 40) return;
+        var graphics = e.Graphics;
+        using (var rim = new Pen(InstrumentSkin.Edge))
+        using (var surface = new SolidBrush(Color.FromArgb(9, 20, 12)))
+        {
+            graphics.FillRectangle(surface, box);
+            graphics.DrawRectangle(rim, box.Left, box.Top, box.Width - 1, box.Height - 1);
+        }
+        int width = box.Width - 36;
+        TextRenderer.DrawText(graphics, "初回セットアップ", title,
+            new Rectangle(box.Left + 18, box.Top + 14, width, 30), ForeColor,
+            TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter);
+
+        int unit = Math.Max(1, (width - 12) / Steps.Length);
+        for (int i = 0; i < Steps.Length; i++)
+        {
+            int x = box.Left + 18 + i * (unit + 4);
+            Color accent = i == step ? ForeColor : i < step ? InstrumentSkin.Edge : Color.FromArgb(39, 57, 43);
+            using (var fill = new SolidBrush(accent)) graphics.FillRectangle(fill, x, box.Top + 57, unit, 3);
+            Color stepInk = i == step ? ForeColor : Color.FromArgb(119, 156, 123);
+            TextRenderer.DrawText(graphics, Steps[i], body,
+                new Rectangle(x, box.Top + 65, unit, 23), stepInk,
+                TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+        }
+        TextRenderer.DrawText(graphics, detail, body,
+            new Rectangle(box.Left + 18, box.Top + 96, width, 64),
+            hasError ? Color.FromArgb(255, 153, 157) : Color.FromArgb(214, 234, 217),
+            TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            title.Dispose();
+            body.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
+
 internal sealed class TranslationDrawer : Panel
 {
     private readonly Label heading = new Label();
@@ -326,6 +447,13 @@ internal sealed class TranslationDrawer : Panel
         body.Text = next;
     }
 
+    internal static int WidthFor(int available)
+    {
+        return Math.Min(455, Math.Min(available, Math.Max(170, (int)(available * .48))));
+    }
+
+    internal bool IsAnimating(bool open) { return open ? slide < 1 : slide > 0; }
+
     internal void Advance(Size area, bool open, double time)
     {
         double step = Math.Min(.05, Math.Max(0, time - lastTick)) / .19;
@@ -333,7 +461,7 @@ internal sealed class TranslationDrawer : Panel
         slide = open ? Math.Min(1, slide + step) : Math.Max(0, slide - step);
         if (!SystemInformation.IsMenuAnimationEnabled) slide = open ? 1 : 0;
         if (slide <= 0 || area.Width < 2 || area.Height < 2) { Visible = false; return; }
-        int width = Math.Min(455, Math.Min(area.Width, Math.Max(170, (int)(area.Width * .48))));
+        int width = WidthFor(area.Width);
         double eased = slide * slide * (3 - 2 * slide);
         var target = new Rectangle(area.Width - (int)Math.Ceiling(eased * width), 0, width, area.Height);
         if (Bounds != target) Bounds = target;

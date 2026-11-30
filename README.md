@@ -4,22 +4,21 @@
 
 ## リリース
 
-最新テスト版は **v0.1.1** です。
+最新テスト版は **v0.1.3** です。
 
-- **[Windows版ZIPをダウンロード](https://github.com/Suigin-10000/GameTranslate/releases/download/v0.1.1/GameTranslate-GitHub-Windows-x64-v0.1.1.zip)**
-- [v0.1.1のリリースページ](https://github.com/Suigin-10000/GameTranslate/releases/tag/v0.1.1)で変更内容を確認
+- **[Windows版ZIPをダウンロード](https://github.com/Suigin-10000/GameTranslate/releases/download/v0.1.3/GameTranslate-GitHub-Windows-x64-v0.1.3.zip)**
+- [v0.1.3のリリースページ](https://github.com/Suigin-10000/GameTranslate/releases/tag/v0.1.3)で変更内容を確認
 - [過去のリリース一覧](https://github.com/Suigin-10000/GameTranslate/releases)
 
-ダウンロード後は、ZIPを展開して初回だけ `Setup.cmd` を実行します。[画像付きの使い方](docs/USER-GUIDE.md)
+**ZIPを展開したら、`ゲーム翻訳.exe` を起動するだけです。** 初回はアプリ内に準備状況が表示されます。[画像付きの使い方](docs/USER-GUIDE.md)
 
 ![ゲーム翻訳の操作例。ゲーム画面の英語を右側のパネルに日本語で表示。](docs/images/translation-panel.png)
 
 ## Windows版の使い方
 
 1. **Releases** から、**Assets** にある名前が `GameTranslate-GitHub-Windows-x64` で始まるZIPをダウンロードして、すべて展開します。`Code → Download ZIP` や `Source code (zip)` はソースコードを取得するリンクです。
-2. 64ビット版のPython 3.10、3.11、3.12のいずれかを用意します。Visual C++ランタイムが未導入なら、Microsoftのx64版も入れます。[Python公式](https://www.python.org/downloads/windows/) · [Microsoft公式](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
-3. インターネットにつないで `Setup.cmd` を実行し、`Setup complete` と表示されるまで待ちます。
-4. `ゲーム翻訳.exe` を起動し、左側の **＋** からゲームを登録します。初回のゲーム一覧は空です。
+2. 初回はインターネットにつないで `ゲーム翻訳.exe` を起動します。キャプチャー欄にセットアップの進捗が表示されます。対応するPythonがなければ、アプリのフォルダー内に自動で用意します。
+3. 準備が終わったら、左側の **＋** からゲーム本体のexeを登録します。次回からも `ゲーム翻訳.exe` を開くだけで使えます。
 
 セットアップ完了後の翻訳にインターネット接続やAPIキーは不要です。ゲーム登録や表示設定、困ったときの手順は、画像付きの説明書を参照してください。[使い方の説明書](docs/USER-GUIDE.md) · [モデルの出典とライセンス](THIRD-PARTY.md)
 
@@ -30,7 +29,7 @@ Windows x64で、.NET Framework 4.8、Zig 0.14.1、64ビット版 Python 3.10〜
 ```powershell
 .\Build.ps1 -LlamaSource C:\path\to\llama.cpp-b12758
 python Get-Models.py build/data
-.\build\Setup.cmd
+.\build\ゲーム翻訳.exe
 ```
 
-`Build.ps1` の `-Zig` で `zig.exe` のパスを指定できます。`Get-Models.py` は公式配布元からモデルを取得してSHA-256を確認します。ビルドと初回セットアップが完了したら、`build` フォルダーの `ゲーム翻訳.exe` を起動します。
+`Build.ps1` の `-Zig` で `zig.exe` のパスを指定できます。`Get-Models.py` は公式配布元からモデルを取得してSHA-256を確認します。`build` フォルダーの `ゲーム翻訳.exe` の初回起動時にセットアップが始まります。

@@ -497,6 +497,7 @@ internal sealed class Studio : AspectRatioWindow
     private readonly ToolTip tips = new ToolTip();
     private readonly Label hardwareStatus = new Label();
     private readonly Panel previewHost = new Panel();
+    private readonly SetupStatusPanel setupPanel = new SetupStatusPanel();
     private readonly TranslationDrawer drawer = new TranslationDrawer();
     private readonly DrawerLockButton drawerLock = new DrawerLockButton();
     private readonly DrawerToggleButton drawerToggle = new DrawerToggleButton();
@@ -540,8 +541,12 @@ internal sealed class Studio : AspectRatioWindow
     private static readonly int[] TranslationLimits = { 10, 20, 30 };
     private readonly Button pause;
     private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    private readonly System.Windows.Forms.Timer drawerTimer = new System.Windows.Forms.Timer();
+    private readonly System.Windows.Forms.Timer setupTimer = new System.Windows.Forms.Timer();
     private readonly string data = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data");
     private Process worker;
+    private Process setup;
+    private DateTime setupStarted;
     private WorkerMessage newestFrame;
     private IntPtr target;
     private int targetPid;
@@ -645,9 +650,7 @@ internal sealed class Studio : AspectRatioWindow
         drawerLock.Click += delegate { ChangeDrawerPreference(); };
         drawerToggle.Click += delegate {
             if (drawerLock.Pinned) return;
-            drawerOpen = !drawerOpen;
-            UpdateDrawerButtons();
-            UpdateDrawer();
+            SetDisplayMode(!drawerOpen);
         };
 
         var tools = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, AutoScroll = true,
@@ -757,7 +760,6 @@ internal sealed class Studio : AspectRatioWindow
         tips.SetToolTip(displayPanel, "確定した訳を右側のパネルに表示します。");
         displayGroup.Controls.Add(displayOverlay);
         displayGroup.Controls.Add(displayPanel);
-        preview.Dock = DockStyle.Fill;
         preview.Margin = Padding.Empty;
         previewHost.Dock = DockStyle.Fill;
         previewHost.Margin = Padding.Empty;
@@ -766,6 +768,10 @@ internal sealed class Studio : AspectRatioWindow
         drawer.BringToFront();
         previewHost.Controls.Add(translationBadge);
         translationBadge.BringToFront();
+        previewHost.Controls.Add(setupPanel);
+        setupPanel.BringToFront();
+        setupPanel.RetryRequested += delegate { StartOrSetup(); };
+        previewHost.SizeChanged += delegate { UpdateDrawer(); };
         main.Controls.Add(previewHost, 0, 2);
         status.Dock = DockStyle.Fill;
         status.ForeColor = Color.FromArgb(125, 189, 135);
@@ -822,9 +828,13 @@ internal sealed class Studio : AspectRatioWindow
         UpdateGameActions();
         RefreshSelection();
         RefreshSettings();
-        Shown += delegate { UpdateDrawer(); hardware.Start(); StartWorker(); };
+        Shown += delegate { UpdateGameActions(); UpdateDrawer(); hardware.Start(); StartOrSetup(); };
         timer.Interval = 10;
         timer.Tick += delegate { UpdateStudio(); };
+        drawerTimer.Interval = 15;
+        drawerTimer.Tick += delegate { UpdateDrawer(); };
+        setupTimer.Interval = 150;
+        setupTimer.Tick += delegate { UpdateSetup(); };
     }
 
     private static Label LabelFor(string text, int size, bool heading)
@@ -1082,16 +1092,125 @@ internal sealed class Studio : AspectRatioWindow
         SendCapture(target, true);
     }
 
-    private void StartWorker()
+    private string ReadyPython()
     {
-        string python = Path.Combine(data, "runtime", "python.exe");
-        if (!File.Exists(python))
-            python = Path.Combine(data, ".venv", "Scripts", "python.exe");
-        if (!File.Exists(python))
+        string bundled = Path.Combine(data, "runtime", "python.exe");
+        if (File.Exists(bundled)) return bundled;
+        string installed = Path.Combine(data, ".venv", "Scripts", "python.exe");
+        try
         {
-            Fail("初回セットアップが必要です。READMEを開き、Setup.cmdを実行してください。");
+            if (File.Exists(installed) && File.ReadAllText(Path.Combine(data, ".setup-ready")).Trim() == "1")
+            {
+                var libraries = new[] { "llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll", "ggml-vulkan.dll", "libomp.dll" };
+                foreach (string library in libraries)
+                    if (!File.Exists(Path.Combine(data, "ai", library))) return null;
+                return installed;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return null;
+    }
+
+    private void StartOrSetup()
+    {
+        if (setup != null || worker != null) return;
+        string python = ReadyPython();
+        if (python != null)
+        {
+            setupPanel.Hide();
+            SetWaiting(selectedGame == null ? "左の「＋」からゲームを追加してください" : "ゲームをまっています");
+            StartWorker(python);
             return;
         }
+
+        setupPanel.ShowProgress(0, "アプリを動かすための準備を始めています。");
+        setupPanel.BringToFront();
+        status.Text = "初回セットアップ";
+        if (!File.Exists(Path.Combine(data, "ai", "Hy-MT2-1.8B-Q4_K_M.gguf")))
+        {
+            ShowSetupError("AIモデルが見つかりません。Windows版ZIPをすべて展開してください。");
+            return;
+        }
+        string script = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Setup.ps1");
+        if (!File.Exists(script))
+        {
+            ShowSetupError("セットアップのファイルが見つかりません。Windows版ZIPをすべて展開してください。");
+            return;
+        }
+        string powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        var start = new ProcessStartInfo
+        {
+            FileName = powershell,
+            Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\" -ShowProgress",
+            WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        try
+        {
+            setupStarted = DateTime.UtcNow;
+            setup = Process.Start(start);
+            if (setup == null) throw new InvalidOperationException();
+            setupTimer.Start();
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            ShowSetupError("セットアップを開始できませんでした。ファイルの展開先を確認して再試行してください。");
+        }
+        catch (InvalidOperationException)
+        {
+            ShowSetupError("セットアップを開始できませんでした。再試行してください。");
+        }
+    }
+
+    private void UpdateSetup()
+    {
+        if (setup == null) return;
+        string phase = String.Empty;
+        string progress = Path.Combine(data, ".setup-progress");
+        try
+        {
+            if (File.GetLastWriteTimeUtc(progress) >= setupStarted)
+                phase = File.ReadAllText(progress).Trim();
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+
+        switch (phase)
+        {
+            case "python": setupPanel.ShowProgress(0, "アプリ専用のPython環境を準備しています。"); break;
+            case "libraries": setupPanel.ShowProgress(1, "画面の読み取りと翻訳に必要なライブラリを取得しています。"); break;
+            case "inference": setupPanel.ShowProgress(2, "AI翻訳に必要なライブラリを取得・確認しています。"); break;
+            case "verify":
+            case "complete": setupPanel.ShowProgress(3, "翻訳に必要なファイルがそろっているか確認しています。"); break;
+        }
+        if (!setup.HasExited) return;
+        int exitCode = setup.ExitCode;
+        setup.Dispose();
+        setup = null;
+        setupTimer.Stop();
+        if (exitCode == 0 && ReadyPython() != null)
+        {
+            StartOrSetup();
+            return;
+        }
+        if (phase == "error:model")
+            ShowSetupError("AIモデルが見つかりません。Windows版ZIPをすべて展開してください。");
+        else if (phase == "error:verify")
+            ShowSetupError("ライブラリを読み込めませんでした。READMEにあるVisual C++ランタイムを確認してください。詳細は data\\setup.log にあります。");
+        else
+            ShowSetupError("準備が完了しませんでした。ネット接続とフォルダーの書き込み権限を確認して再試行してください。詳細は data\\setup.log にあります。");
+    }
+
+    private void ShowSetupError(string message)
+    {
+        status.Text = "セットアップを完了できません";
+        setupPanel.ShowError(message);
+    }
+
+    private void StartWorker(string python)
+    {
         var start = new ProcessStartInfo
         {
             FileName = python,
@@ -1446,7 +1565,11 @@ internal sealed class Studio : AspectRatioWindow
     private void ChangeDrawerPreference()
     {
         drawerLock.Pinned = !drawerLock.Pinned;
-        if (drawerLock.Pinned) drawerOpen = true;
+        if (drawerLock.Pinned && !drawerOpen)
+        {
+            SetDisplayMode(true);
+            return;
+        }
         UpdateDrawerButtons();
         UpdateDrawer();
         SaveDrawerPreference();
@@ -1488,7 +1611,14 @@ internal sealed class Studio : AspectRatioWindow
     private void UpdateDrawer()
     {
         double time = captureClock.Elapsed.TotalSeconds;
-        drawer.Advance(previewHost.ClientSize, drawerOpen || drawerLock.Pinned, time);
+        bool open = drawerOpen || drawerLock.Pinned;
+        Size area = previewHost.ClientSize;
+        drawer.Advance(area, open, time);
+        // Keep the GPU swap chain outside the drawer without resizing it on each animation frame.
+        int reserved = open || drawer.Visible ? TranslationDrawer.WidthFor(area.Width) : 0;
+        var viewportBounds = new Rectangle(0, 0, area.Width - reserved, area.Height);
+        if (preview.Bounds != viewportBounds) preview.Bounds = viewportBounds;
+        drawerTimer.Enabled = drawer.IsAnimating(open);
         translationBadge.Advance(preview.VideoBounds(), translationBusy && preview.HasFrame, time);
     }
 
@@ -1509,6 +1639,11 @@ internal sealed class Studio : AspectRatioWindow
         hardware.Dispose();
         timer.Stop();
         timer.Dispose();
+        drawerTimer.Stop();
+        drawerTimer.Dispose();
+        setupTimer.Stop();
+        setupTimer.Dispose();
+        if (setup != null) setup.Dispose();
         tips.Dispose();
         if (worker != null)
         {

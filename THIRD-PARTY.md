@@ -20,7 +20,8 @@ Windows版のネイティブ実行ファイルには Zig 0.14.1 と MinGW-w64 �
 
 ## 利用者のPCにセットアップするもの
 
-- **Python と Visual C++ ランタイム** は各公式配布元から入手します。[Python](https://www.python.org/downloads/windows/) · [Microsoft](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
+- **Python** は対応する既存の64ビット版を使います。見つからない場合は、Python Software Foundationの公式配布パッケージをNuGetから取得し、SHA-256を確認してアプリ内に展開します。[Python公式のNuGet説明](https://docs.python.org/3.12/using/windows.html#the-nuget-org-packages) · [配布パッケージ](https://www.nuget.org/packages/python/3.12.10)
+- **Visual C++ ランタイム** が必要な場合はMicrosoftの公式ページから入手します。[Microsoft](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
 - **Python パッケージ** は `requirements.txt` に従い、PyPIから直接取得します。具体的なバージョンと条件は、各配布物のライセンスを参照してください。[CTranslate2](https://pypi.org/project/ctranslate2/4.8.1/) · [Shapely](https://pypi.org/project/shapely/2.1.2/) · [RapidOCR](https://pypi.org/project/rapidocr-onnxruntime/1.4.4/)
 - **llama.cpp / ggml** は公式Windows x64 Vulkan版 b12758 から取得します。MITライセンス。実行ライブラリが使う LLVM OpenMP のライセンスと通知は公式アーカイブから一緒に取り出します。[公式リリース](https://github.com/ggml-org/llama.cpp/releases/tag/b12758) · [llama.cppのライセンス](https://github.com/ggml-org/llama.cpp/blob/b12758/LICENSE)
 
