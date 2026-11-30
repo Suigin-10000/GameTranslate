@@ -809,6 +809,8 @@ internal sealed class Studio : AspectRatioWindow
             RefreshSelection(); SwitchTarget(IntPtr.Zero); lastCheck = DateTime.MinValue;
         };
         selectedGame = games.SelectedItem as string;
+        if (selectedGame == null)
+            SetWaiting("左の「＋」からゲームを追加してください");
         add.Click += delegate { AddGame(); };
         pause.Click += delegate {
             paused = !paused;
@@ -1000,7 +1002,6 @@ internal sealed class Studio : AspectRatioWindow
             foreach (var game in File.ReadAllLines(RegistryPath))
                 if (!String.IsNullOrWhiteSpace(game)) games.Items.Add(game);
         }
-        else games.Items.Add("EscapeFromTarkov");
         if (games.Items.Count > 0) games.SelectedIndex = 0;
         games.Items.Add(AddRow);
     }

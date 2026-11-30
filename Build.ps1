@@ -35,3 +35,4 @@ New-Item -ItemType Directory -Path $notices -Force | Out-Null
 foreach ($name in @('LICENSE-Zig.txt', 'LICENSE-MinGW-w64.txt')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "notices\$name") -Destination $notices
 }
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'docs') -Destination $Output -Recurse -Force

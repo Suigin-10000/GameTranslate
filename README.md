@@ -2,14 +2,18 @@
 
 ゲーム画面の英語を自動で読み取り、日本語に翻訳するWindowsアプリです。翻訳はPC内で行います。
 
+**[Windows版をダウンロード](https://github.com/Suigin-10000/GameTranslate/releases)** · **[画像付きの使い方](docs/USER-GUIDE.md)**
+
+![ゲーム翻訳の操作例。ゲーム画面の英語を右側のパネルに日本語で表示。](docs/images/translation-panel.png)
+
 ## Windows版の使い方
 
-1. ZIPを展開し、書き込みできるフォルダーに置きます。
-2. 64ビット版 Python 3.10、3.11、3.12 のいずれかをインストールします。未導入の場合は、Microsoftの Visual C++ v14 再頒布可能パッケージ（x64）も入れます。[Python公式](https://www.python.org/downloads/windows/) · [Microsoft公式](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
-3. インターネットに接続して `Setup.cmd` を実行します。最初の1回だけ、PyPIとllama.cppのGitHub Releasesから実行ライブラリを取得します。翻訳・OCRモデルはWindows版ZIPに入っています。
-4. `ゲーム翻訳.exe` を起動し、「＋」からゲームを登録します。訳文の表示先は「画面」と「パネル」から選べます。
+1. **Releases** から、**Assets** にある名前が `GameTranslate-GitHub-Windows-x64` で始まるZIPをダウンロードして、すべて展開します。`Code → Download ZIP` や `Source code (zip)` はソースコードを取得するリンクです。
+2. 64ビット版のPython 3.10、3.11、3.12のいずれかを用意します。Visual C++ランタイムが未導入なら、Microsoftのx64版も入れます。[Python公式](https://www.python.org/downloads/windows/) · [Microsoft公式](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
+3. インターネットにつないで `Setup.cmd` を実行し、`Setup complete` と表示されるまで待ちます。
+4. `ゲーム翻訳.exe` を起動し、左側の **＋** からゲームを登録します。初回のゲーム一覧は空です。
 
-セットアップ完了後の翻訳にインターネット接続やAPIキーは不要です。モデルの出典とライセンスは [THIRD-PARTY.md](THIRD-PARTY.md) を参照してください。
+セットアップ完了後の翻訳にインターネット接続やAPIキーは不要です。ゲーム登録や表示設定、困ったときの手順は、画像付きの説明書を参照してください。[使い方の説明書](docs/USER-GUIDE.md) · [モデルの出典とライセンス](THIRD-PARTY.md)
 
 ## ソースからビルド
 
