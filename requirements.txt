@@ -1,0 +1,12 @@
+ctranslate2==4.8.1
+numpy==2.2.6
+onnxruntime==1.23.2
+opencv-python==5.1.0.95
+Pillow==12.3.0
+pyclipper==1.4.0
+PyYAML==6.0.4
+rapidocr-onnxruntime==1.4.4
+sentencepiece==0.2.3
+setuptools==80.9.0
+shapely==2.1.2
+windows-capture==2.0.1

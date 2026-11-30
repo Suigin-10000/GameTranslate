@@ -1,0 +1,15 @@
+build/
+data/
+*.zip
+*.exe
+*.dll
+*.pdb
+*.gguf
+*.onnx
+.venv/
+__pycache__/
+games.txt
+capture-level.txt
+short-text-limit.txt
+translation-model.txt
+translation-panel.txt
