@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Text.RegularExpressions;
@@ -267,6 +268,98 @@ internal sealed class TranslationBadge : Control
     }
 }
 
+internal sealed class SetupIntroPanel : Panel
+{
+    private const string Heading = "ゲーム翻訳へようこそ";
+    private const string Guide = "ゲーム画面の英語を読み取り、日本語に訳します。訳文は映像の上や、訳文だけの画面で読めます。\n\n最初に必要なファイルを取得します。準備後は、読み取りもAI翻訳もこのPCの中だけで行います。";
+    private const TextFormatFlags CopyFlags = TextFormatFlags.WordBreak | TextFormatFlags.NoPadding;
+    internal event EventHandler BeginRequested;
+    private readonly Button start = new Button();
+    private readonly Font title = new Font("Yu Gothic UI", 21, FontStyle.Bold, GraphicsUnit.Pixel);
+    private readonly Font body = new Font("Yu Gothic UI", 14, FontStyle.Regular, GraphicsUnit.Pixel);
+    private readonly Font smallButton = new Font("Yu Gothic UI", 11, FontStyle.Regular, GraphicsUnit.Pixel);
+
+    internal SetupIntroPanel()
+    {
+        DoubleBuffered = true;
+        ResizeRedraw = true;
+        Dock = DockStyle.Fill;
+        BackColor = InstrumentSkin.Dark;
+        ForeColor = InstrumentSkin.Phosphor;
+        AccessibleName = "ゲーム翻訳の使い方";
+        AccessibleDescription = Guide;
+        AutoScroll = true;
+        start.Text = "セットアップを始める";
+        start.Font = body;
+        start.Size = new Size(172, 32);
+        start.FlatStyle = FlatStyle.Flat;
+        start.FlatAppearance.BorderColor = InstrumentSkin.Edge;
+        start.BackColor = Color.FromArgb(25, 55, 33);
+        start.ForeColor = ForeColor;
+        start.Click += delegate { if (BeginRequested != null) BeginRequested(this, EventArgs.Empty); };
+        Controls.Add(start);
+        Visible = false;
+    }
+
+    private Size MeasureCard(int width)
+    {
+        var available = new Size(Math.Max(1, width - 32), 500);
+        int copyHeight = TextRenderer.MeasureText(Heading, title, available, CopyFlags).Height
+            + TextRenderer.MeasureText(Guide, body, available, CopyFlags).Height;
+        return new Size(width, Math.Max(190, 91 + copyHeight));
+    }
+
+    private Size CardSize()
+    {
+        int width = Math.Max(1, Math.Min(530, Width - 16));
+        Size size = MeasureCard(width);
+        return size.Height + 8 <= Height ? size : MeasureCard(Math.Max(1, width - SystemInformation.VerticalScrollBarWidth));
+    }
+
+    private Rectangle Card(Size size)
+    {
+        return new Rectangle((ClientSize.Width - size.Width) / 2,
+            Math.Max(4, (Height - size.Height) / 2) + AutoScrollPosition.Y, size.Width, size.Height);
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        Size size = CardSize();
+        AutoScrollMinSize = size.Height + 8 > Height ? new Size(0, size.Height + 8) : Size.Empty;
+        Rectangle card = Card(size);
+        start.SetBounds(card.Left + 16, card.Bottom - 44, Math.Max(1, Math.Min(172, card.Width - 32)), 32);
+        start.Font = start.Width < 150 ? smallButton : body;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        Rectangle card = Card(CardSize());
+        if (card.Width < 40) return;
+        using (var path = InstrumentSkin.Chamfer(card, 6))
+        using (var fill = new SolidBrush(Color.FromArgb(12, 28, 17)))
+        using (var edge = new Pen(InstrumentSkin.Edge))
+        {
+            e.Graphics.FillPath(fill, path);
+            e.Graphics.DrawPath(edge, path);
+        }
+        int textWidth = card.Width - 32;
+        int headingHeight = TextRenderer.MeasureText(Heading, title, new Size(textWidth, 500), CopyFlags).Height;
+        TextRenderer.DrawText(e.Graphics, Heading, title,
+            new Rectangle(card.Left + 16, card.Top + 12, textWidth, headingHeight), ForeColor, CopyFlags);
+        int bodyTop = card.Top + 22 + headingHeight;
+        TextRenderer.DrawText(e.Graphics, Guide, body,
+            new Rectangle(card.Left + 16, bodyTop, textWidth, card.Bottom - bodyTop - 52), ForeColor, CopyFlags);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { title.Dispose(); body.Dispose(); smallButton.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
+
 internal sealed class SetupStatusPanel : Panel
 {
     private static readonly string[] Steps = { "Python環境", "読み取り・翻訳", "AI実行ライブラリ", "動作確認" };
@@ -276,6 +369,8 @@ internal sealed class SetupStatusPanel : Panel
     private int step;
     private string detail = String.Empty;
     private bool hasError;
+    private readonly Timer animation = new Timer { Interval = 32 };
+    private readonly Stopwatch stageMotion = Stopwatch.StartNew();
     internal event EventHandler RetryRequested;
 
     internal SetupStatusPanel()
@@ -296,6 +391,10 @@ internal sealed class SetupStatusPanel : Panel
         retry.Click += delegate { if (RetryRequested != null) RetryRequested(this, EventArgs.Empty); };
         retry.Visible = false;
         Controls.Add(retry);
+        animation.Tick += delegate {
+            Rectangle box = StatusBounds();
+            Invalidate(new Rectangle(box.Left + 16, box.Top + 53, Math.Max(1, box.Width - 32), 14));
+        };
         Visible = false;
     }
 
@@ -312,6 +411,7 @@ internal sealed class SetupStatusPanel : Panel
     private void Apply(int currentStep, string message, bool error)
     {
         if (Visible && step == currentStep && detail == message && hasError == error) return;
+        if (!Visible || step != currentStep || hasError) stageMotion.Restart();
         step = currentStep;
         detail = message;
         hasError = error;
@@ -319,7 +419,14 @@ internal sealed class SetupStatusPanel : Panel
         PositionRetry();
         retry.Visible = error;
         Visible = true;
+        animation.Enabled = !error && Visible;
         Invalidate();
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (animation != null) animation.Enabled = Visible && !hasError;
     }
 
     private Rectangle StatusBounds()
@@ -365,7 +472,22 @@ internal sealed class SetupStatusPanel : Panel
         {
             int x = box.Left + 18 + i * (unit + 4);
             Color accent = i == step ? ForeColor : i < step ? InstrumentSkin.Edge : Color.FromArgb(39, 57, 43);
-            using (var fill = new SolidBrush(accent)) graphics.FillRectangle(fill, x, box.Top + 57, unit, 3);
+            var bar = new Rectangle(x, box.Top + 57, unit, 3);
+            using (var fill = new SolidBrush(i == step && !hasError ? InstrumentSkin.Edge : accent))
+                graphics.FillRectangle(fill, bar);
+            if (i == step && !hasError)
+            {
+                double elapsed = stageMotion.Elapsed.TotalSeconds;
+                int widthOfLight = Math.Max(2, unit / 3);
+                int start = bar.Left + (int)((unit + widthOfLight) * (elapsed % 1.1 / 1.1)) - widthOfLight;
+                var light = Rectangle.Intersect(bar, new Rectangle(start, bar.Top, widthOfLight, bar.Height));
+                if (!light.IsEmpty)
+                    using (var brush = new SolidBrush(ForeColor)) graphics.FillRectangle(brush, light);
+                double flash = Math.Max(0, 1 - elapsed / .19);
+                if (flash > 0)
+                    using (var brush = new SolidBrush(Color.FromArgb((int)(140 * flash), ForeColor)))
+                        graphics.FillRectangle(brush, Rectangle.Inflate(bar, 0, 1));
+            }
             Color stepInk = i == step ? ForeColor : Color.FromArgb(119, 156, 123);
             TextRenderer.DrawText(graphics, Steps[i], body,
                 new Rectangle(x, box.Top + 65, unit, 23), stepInk,
@@ -381,8 +503,117 @@ internal sealed class SetupStatusPanel : Panel
     {
         if (disposing)
         {
+            animation.Dispose();
             title.Dispose();
             body.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
+
+internal sealed class CaptureTab : Button
+{
+    internal bool Selected { get; private set; }
+
+    internal CaptureTab(string text)
+    {
+        Text = text;
+        AccessibleRole = AccessibleRole.PageTab;
+        FlatStyle = FlatStyle.Flat;
+        Size = new Size(105, 25);
+        Margin = new Padding(0, 0, 3, 0);
+        Cursor = Cursors.Hand;
+    }
+
+    internal void SetSelected(bool selected)
+    {
+        Selected = selected;
+        AccessibleDescription = selected ? "選択中" : String.Empty;
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var rect = new Rectangle(0, 1, Width - 1, Height - 1);
+        Color fill = Selected ? Color.FromArgb(22, 47, 28) : Color.FromArgb(10, 22, 13);
+        Color ink = Selected ? InstrumentSkin.Phosphor : Color.FromArgb(141, 173, 145);
+        using (var path = InstrumentSkin.Chamfer(rect, 4))
+        using (var brush = new SolidBrush(fill))
+        using (var edge = new Pen(InstrumentSkin.Edge))
+        {
+            e.Graphics.FillPath(brush, path);
+            e.Graphics.DrawPath(edge, path);
+            if (Selected)
+            {
+                using (var line = new Pen(ink)) e.Graphics.DrawLine(line, 5, 1, Width - 6, 1);
+                e.Graphics.FillRectangle(brush, 1, Height - 2, Width - 2, 2);
+            }
+        }
+        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ink,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        if (Focused && ShowFocusCues)
+            ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -4, -4), ink, fill);
+    }
+}
+
+internal sealed class StartupPanel : Panel
+{
+    private readonly Stopwatch clock = new Stopwatch();
+    private readonly Timer animation = new Timer { Interval = 16 };
+    private readonly Font labelFont = new Font("Yu Gothic UI", 15, FontStyle.Bold, GraphicsUnit.Pixel);
+
+    internal StartupPanel()
+    {
+        DoubleBuffered = true;
+        ResizeRedraw = true;
+        Dock = DockStyle.Fill;
+        BackColor = InstrumentSkin.Dark;
+        Visible = false;
+        animation.Tick += delegate {
+            if (clock.ElapsedMilliseconds >= 500)
+            {
+                Hide();
+                animation.Stop();
+            }
+            else Invalidate();
+        };
+    }
+
+    internal void Play()
+    {
+        clock.Restart();
+        BringToFront();
+        Show();
+        animation.Start();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        int width = Math.Min(326, ClientSize.Width - 28);
+        if (width < 32) return;
+        int x = (ClientSize.Width - width) / 2, y = ClientSize.Height / 2;
+        double elapsed = clock.Elapsed.TotalSeconds;
+        int lit = (int)Math.Min(4, elapsed / .10);
+        using (var edge = new Pen(InstrumentSkin.Edge))
+        using (var line = new Pen(InstrumentSkin.Phosphor))
+        {
+            e.Graphics.DrawLine(edge, x, y, x + width, y);
+            e.Graphics.DrawLine(line, x, y, x + (int)(width * Math.Min(1, elapsed / .39)), y);
+        }
+        for (int index = 0; index < 4; index++)
+            using (var light = new SolidBrush(index < lit ? InstrumentSkin.Phosphor : InstrumentSkin.Edge))
+                e.Graphics.FillRectangle(light, x + index * 10, y + 12, 5, 5);
+        TextRenderer.DrawText(e.Graphics, "起動中", labelFont, new Rectangle(x, y - 31, width, 25),
+            InstrumentSkin.Phosphor, TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            animation.Dispose();
+            labelFont.Dispose();
         }
         base.Dispose(disposing);
     }

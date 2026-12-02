@@ -2,6 +2,7 @@
 import ctypes
 from ctypes import wintypes
 import json
+import math
 import mmap
 import struct
 import os
@@ -95,16 +96,23 @@ class Translation:
             self.cache.popitem(last=False)
         return output
 
-    def read(self, image, top):
+    def read(self, image, top, region=None, quick=False):
         h, w = image.shape[:2]
-        offset = int(h * top)
-        original = image[offset:, :, :]
+        left, upper, right, bottom = pixel_region(region, w, h) if region else (0, int(h * top), w, h)
+        original = image[upper:bottom, left:right]
+        offset = numpy.array((left, upper), dtype=numpy.float32)
+        if quick:
+            quick_lines = flat_caption_lines(original, single_complete=True)
+            if quick_lines:
+                boxes = self.recognize(original, [line + offset for line in quick_lines], w, h, left, upper)
+                if boxes:
+                    return boxes
         oh, ow = original.shape[:2]
         scale = min(1, 1280 / max(ow, oh))
         detector_image = original if scale == 1 else cv2.resize(
             original, (max(1, round(ow * scale)), max(1, round(oh * scale))), interpolation=cv2.INTER_AREA)
-        lines = self.locate(detector_image, ow, oh)
-        return self.recognize(original, lines, w, h, 0, offset)
+        lines = [line + offset for line in self.locate(detector_image, ow, oh)]
+        return self.recognize(original, lines, w, h, left, upper)
 
     def locate(self, detector_image, width, height):
         detected, _ = self.ocr.auto_text_det(detector_image)
@@ -599,7 +607,7 @@ class GpuOcr:
         struct.pack_into("<6i", self.shared, 4, settings[0], kind, *region)
         struct.pack_into("<i", self.shared, 0, self.request)
         deadline = perf_counter() + 1.2
-        while not stopping.wait(.004) and not active.closed and active.settings == settings:
+        while not stopping.is_set() and not active.closed and active.settings == settings:
             if struct.unpack_from("<i", self.shared, 32)[0] == self.request:
                 status, source_w, source_h, width, height = struct.unpack_from("<5i", self.shared, 36)
                 if status <= 0 or min(width, height, source_w, source_h) <= 0:
@@ -610,6 +618,7 @@ class GpuOcr:
                 return source_w, source_h, cv2.cvtColor(pixels, cv2.COLOR_BGRA2BGR)
             if perf_counter() >= deadline:
                 return None
+            stopping.wait(.004)
 
 
 class GpuSource:
@@ -623,7 +632,24 @@ class GpuSource:
         self.closed = True
 
 
-def text_region(lines, width, height):
+def normalized_region(value):
+    if not isinstance(value, dict):
+        return None
+    try:
+        x, y, w, h = (float(value[key]) for key in ("x", "y", "w", "h"))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if not all(map(math.isfinite, (x, y, w, h))) or not (0 <= x < 1 and 0 <= y < 1 and w > 0 and h > 0):
+        return None
+    return x, y, min(1., x + w), min(1., y + h)
+
+
+def pixel_region(region, width, height):
+    left, top, right, bottom = region
+    return int(left * width), int(top * height), math.ceil(right * width), math.ceil(bottom * height)
+
+
+def text_region(lines, width, height, limit=None):
     corners = numpy.concatenate(lines)
     side = max(24, int(width * .08))
     vertical = max(12, int(height * .055))
@@ -631,6 +657,9 @@ def text_region(lines, width, height):
     top = max(0, int(corners[:, 1].min()) - vertical)
     right = min(width, int(corners[:, 0].max()) + side)
     bottom = min(height, int(corners[:, 1].max()) + vertical)
+    if limit:
+        x0, y0, x1, y1 = pixel_region(limit, width, height)
+        left, top, right, bottom = max(left, x0), max(top, y0), min(right, x1), min(bottom, y1)
     return left, top, right - left, bottom - top
 
 
@@ -690,7 +719,7 @@ def locate_screen(translation, detector, width, height, region=None, quick=False
     return [line + offset for line in translation.locate(scan, (x1-x0)*fx, (y1-y0)*fy)]
 
 
-def flat_caption_lines(image):
+def flat_caption_lines(image, single_complete=False):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     frequencies = numpy.bincount(gray[::4, ::4].ravel(), minlength=256)
     peak = int(frequencies.argmax())
@@ -709,6 +738,13 @@ def flat_caption_lines(image):
             continue
         x0, y0, x1, y1 = max(0, left-3), max(0, top-3), min(width-1, left+w+3), min(height-1, top+h+3)
         lines.append(numpy.array(((x0, y0), (x1, y0), (x1, y1), (x0, y1)), dtype=numpy.float32))
+    if single_complete:
+        if len(lines) != 1:
+            return []
+        left, top = lines[0][0].astype(int)
+        right, bottom = lines[0][2].astype(int)
+        if cv2.countNonZero(ink[top:bottom+1, left:right+1]) < cv2.countNonZero(ink) * .995:
+            return []
     return lines
 
 
@@ -997,7 +1033,7 @@ class DisplayMessages:
         while len(self.cache) > 384:
             self.cache.popitem(last=False)
 
-    def pump(self, ai, translate, now):
+    def pump(self, ai, translate, now, confirmation_delay=CONFIRM_SECONDS):
         changed = False
         for key, source, result, finished in ai.receive():
             if self.job is None or key is not self.job:
@@ -1010,12 +1046,12 @@ class DisplayMessages:
                     self.finalize(key, translate([source])[0])
                 changed = True
         waiting = [message for message in self.visible if message["text"] is None and (
-                   not message["confirm"] or message["seen"] >= 2 and now - message["since"] >= self.CONFIRM_SECONDS)]
+                   not message["confirm"] or message["seen"] >= 2 and now - message["since"] >= confirmation_delay)]
         for message in waiting:
             if message["requested"]:
                 continue
             if message["model"] != "fast":
-                if message["seen"] < 2 or now - message["since"] < self.CONFIRM_SECONDS:
+                if message["seen"] < 2 or now - message["since"] < confirmation_delay:
                     continue
                 message["background"] = self.background_for(message)
             key = self.cache_key(message)
@@ -1034,7 +1070,7 @@ class DisplayMessages:
         if not ai.failed and self.job is None:
             candidate = next((message for message in waiting if message["text"] is None
                               and message["model"] != "fast"
-                              and message["seen"] >= 2 and now - message["since"] >= self.CONFIRM_SECONDS), None)
+                              and message["seen"] >= 2 and now - message["since"] >= confirmation_delay), None)
             if candidate is not None:
                 candidate["requested"] = True
                 self.job = candidate
@@ -1092,7 +1128,7 @@ def ocr_loop(state, stopping, translation, gpu):
         now = perf_counter()
         if active is None or active.closed or now < next_read:
             continue
-        revision, level, minimum, fps, model = settings
+        revision, level, minimum, fps, model, reading_region = settings
         gap = INTERVALS[level - 1]
         gpu_source = isinstance(active, GpuSource)
         if gpu_source:
@@ -1116,18 +1152,24 @@ def ocr_loop(state, stopping, translation, gpu):
                 if sample is None:
                     continue
                 width, height, detector = sample
-                signature = (width, height, hash(detector.tobytes()))
+                limit = pixel_region(reading_region, detector.shape[1], detector.shape[0]) if reading_region else None
+                if limit:
+                    x0, y0, x1, y1 = limit
+                    observed = detector[y0:y1, x0:x1]
+                else:
+                    observed = detector
+                signature = (width, height, observed.shape, hash(observed.tobytes()))
                 refine = False
                 fine_due = (needs_fine_scan and now - last_full_scan >= .55 or now - last_fine_scan >= 2)
                 if (signature != fine_fingerprint and now - source_started >= .55 and fine_due
                         and now - last_fine_check >= .20):
                     last_fine_check = now
-                    refine = changed_region(fine_detector, detector, []) != (0, 0, 0, 0)
+                    refine = changed_region(fine_detector, observed, []) != (0, 0, 0, 0)
                 if signature == fingerprint and not refine:
                     already_read = True
                 else:
                     local_scan = (changed_region(previous_detector, detector, previous_boxes or [])
-                                  if not refine else None)
+                                  if not refine and not limit else None)
                     if local_scan == (0, 0, 0, 0):
                         fingerprint = signature
                         state["scan"] = (active, settings, previous_boxes or [], last_frame, 0, detector)
@@ -1137,8 +1179,8 @@ def ocr_loop(state, stopping, translation, gpu):
                     if local_scan is None:
                         last_full_scan = now
                         needs_fine_scan = not refine
-                        lines = locate_screen(translation, detector, width, height, quick=not refine)
-                        if previous_boxes is None and not refine:
+                        lines = locate_screen(translation, detector, width, height, region=limit, quick=not refine)
+                        if previous_boxes is None and not refine and not limit:
                             lines = first_visible_lines(lines)
                         boxes = []
                     else:
@@ -1148,7 +1190,7 @@ def ocr_loop(state, stopping, translation, gpu):
                         touched = x0 / dw, y0 / dh, x1 / dw, y1 / dh
                         boxes = [box for box in (previous_boxes or []) if not overlaps(box, touched)]
                     if lines:
-                        region = text_region(lines, width, height)
+                        region = text_region(lines, width, height, reading_region)
                         native = gpu.read(active, settings, stopping, 2, region)
                         if native is None or native[:2] != (width, height):
                             continue
@@ -1158,15 +1200,20 @@ def ocr_loop(state, stopping, translation, gpu):
                     previous_detector = detector
                     if refine:
                         last_fine_scan = now
-                        fine_detector = detector
+                        fine_detector = observed
                         fine_fingerprint = signature
             else:
-                signature = (image.shape, hash(image.tobytes()))
+                if reading_region:
+                    x0, y0, x1, y1 = pixel_region(reading_region, image.shape[1], image.shape[0])
+                    observed = image[y0:y1, x0:x1]
+                else:
+                    observed = image
+                signature = (image.shape, hash(observed.tobytes()))
                 if signature == fingerprint:
                     already_read = True
                 else:
                     send("reading", revision=revision)
-                    boxes = translation.read(image, 0)
+                    boxes = translation.read(image, 0, reading_region, quick=bool(reading_region and level >= 9))
             if active is not state["capture"] or active.closed or settings != active.settings:
                 continue
             if already_read:
@@ -1183,22 +1230,23 @@ def ocr_loop(state, stopping, translation, gpu):
 
 
 def translation_loop(state, stopping, translation, ai):
-    last_active = last_scan = None
+    last_active = last_scan = last_region = None
     stats = dict(skipped=0, ocr_ms=0, translate_ms=0, total_ms=0)
     books = DisplayMessages()
     failure_sent = False
     while not stopping.wait(.004):
         active = state["capture"]
-        if active is not last_active:
-            last_active = active
+        settings = active.settings if active is not None else None
+        region = settings[-1] if settings is not None else None
+        if active is not last_active or region != last_region:
+            last_active, last_region = active, region
             books.visible = []
             stats = dict(skipped=0, ocr_ms=0, translate_ms=0, total_ms=0)
         if active is None or active.closed:
             # Drain a running job even if the game was closed.
             books.pump(ai, translation.translate, perf_counter())
             continue
-        settings = active.settings
-        revision, _, minimum, _, model = settings
+        revision, level, minimum, _, model, region = settings
         if model != "fast":
             ai.warmup.set()
         if ai.failed and not failure_sent and model != "fast":
@@ -1221,7 +1269,9 @@ def translation_loop(state, stopping, translation, ai):
                 else:
                     updated = False
         started = perf_counter()
-        finalized = books.pump(ai, translation.translate, started)
+        # Keep the two-sample check, but avoid a separate 100 ms wait at high reading rates.
+        delay = .035 if region and level >= 9 else books.CONFIRM_SECONDS
+        finalized = books.pump(ai, translation.translate, started, delay)
         if finalized:
             stats["translate_ms"] = round((perf_counter() - started) * 1000)
         if (updated or finalized) and active is state["capture"] and not active.closed and settings == active.settings:
@@ -1277,7 +1327,7 @@ def main():
             model = command.get("translation_model", "auto")
             if model not in ("auto", "fast", "hymt2"):
                 model = "auto"
-            settings = (command["revision"], level, minimum, fps, model)
+            settings = (command["revision"], level, minimum, fps, model, normalized_region(command.get("region")))
             if command.get("settings_only"):
                 if active is not None and not active.closed:
                     active.settings = settings

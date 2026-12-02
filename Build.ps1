@@ -14,7 +14,8 @@ $application = -join @([char]0x30b2, [char]0x30fc, [char]0x30e0, [char]0x7ffb, [
 $sources = @('Studio.cs', 'InstrumentSkin.cs', 'GpuPreview.cs', 'HardwareMeter.cs', 'AspectRatioWindow.cs') |
     ForEach-Object { Join-Path $source $_ }
 & $compiler /nologo /unsafe /optimize+ /platform:x64 /codepage:65001 /target:winexe /main:Studio `
-    /r:System.Web.Extensions.dll "/out:$(Join-Path $Output ($application + '.exe'))" @sources
+    /r:System.Web.Extensions.dll "/win32icon:$(Join-Path $source 'GameTranslate.ico')" `
+    "/out:$(Join-Path $Output ($application + '.exe'))" @sources
 if ($LASTEXITCODE -ne 0) { throw 'Windows UI compilation failed.' }
 
 & $Zig cc -target x86_64-windows-gnu -O2 -shared -o (Join-Path $Output 'GameTranslateCapture.dll') `

@@ -25,6 +25,112 @@ internal sealed class GamePreview : Control
     private Size gpuSize;
     private bool overlayDirty, presentDirty;
     internal bool HasFrame { get { return Frame != null || Pixels != null || !gpuSize.IsEmpty; } }
+    private CaptionBounds readingRange;
+    private Point? dragStart;
+    private Point dragEnd;
+    internal bool SelectingRange { get; private set; }
+    internal event Action<CaptionBounds> RangeSelected;
+
+    internal void SetReadingRange(CaptionBounds range)
+    {
+        readingRange = range;
+        RedrawRange();
+    }
+
+    internal void SelectRange(bool selecting)
+    {
+        SelectingRange = selecting;
+        dragStart = null;
+        Capture = false;
+        Cursor = selecting ? Cursors.Cross : Cursors.Default;
+        RedrawRange();
+    }
+
+    private void RedrawRange()
+    {
+        overlayDirty = true;
+        Invalidate();
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (!SelectingRange)
+        {
+            if (placements.Exists(caption => caption.Bounds.Contains(e.Location) && caption.TextHeight > caption.Body.Height))
+                Focus();
+            return;
+        }
+        if (e.Button != MouseButtons.Left || !VideoBounds().Contains(e.Location)) return;
+        dragStart = dragEnd = e.Location;
+        Capture = true;
+        RedrawRange();
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (!dragStart.HasValue) return;
+        Rectangle video = VideoBounds();
+        dragEnd = new Point(Math.Max(video.Left, Math.Min(video.Right, e.X)),
+            Math.Max(video.Top, Math.Min(video.Bottom, e.Y)));
+        RedrawRange();
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (Capture || !dragStart.HasValue) return;
+        dragStart = null;
+        RedrawRange();
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (!dragStart.HasValue || e.Button != MouseButtons.Left) return;
+        OnMouseMove(e);
+        Rectangle box = DragBounds();
+        Rectangle video = VideoBounds();
+        dragStart = null;
+        Capture = false;
+        RedrawRange();
+        if (box.Width < 8 || box.Height < 8 || video.IsEmpty) return;
+        if (RangeSelected != null)
+            RangeSelected(new CaptionBounds { x = (float)(box.X - video.X) / video.Width,
+                y = (float)(box.Y - video.Y) / video.Height, w = (float)box.Width / video.Width,
+                h = (float)box.Height / video.Height });
+    }
+
+    private Rectangle DragBounds()
+    {
+        Point start = dragStart.Value;
+        return Rectangle.FromLTRB(Math.Min(start.X, dragEnd.X), Math.Min(start.Y, dragEnd.Y),
+            Math.Max(start.X, dragEnd.X), Math.Max(start.Y, dragEnd.Y));
+    }
+
+    private void PaintReadingRange(Graphics graphics, Rectangle video)
+    {
+        if (!SelectingRange || !HasFrame) return;
+        Rectangle box = Rectangle.Empty;
+        if (dragStart.HasValue) box = DragBounds();
+        else if (readingRange != null)
+            box = ToPixels(readingRange, video);
+        if (!box.IsEmpty)
+        {
+            using (var shade = new Region(video))
+            using (var dim = new SolidBrush(Color.FromArgb(94, 0, 0, 0)))
+            using (var stroke = new Pen(Phosphor))
+            {
+                shade.Exclude(box);
+                graphics.FillRegion(dim, shade);
+                graphics.DrawRectangle(stroke, box.X, box.Y, Math.Max(0, box.Width - 1), Math.Max(0, box.Height - 1));
+            }
+        }
+        else TextRenderer.DrawText(graphics, "翻訳する範囲をドラッグ  ・  Esc でキャンセル", titleFont,
+            new Rectangle(video.Left + 6, video.Top + 6, video.Width - 12, 23), Phosphor,
+            InstrumentSkin.Dark, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Dib
@@ -173,7 +279,7 @@ internal sealed class GamePreview : Control
         }
     }
 
-    internal int PresentGpu(int width, int height)
+    internal bool RememberGpuFrame(int width, int height)
     {
         bool frameArrived = width > 0 && height > 0;
         if (frameArrived && gpuSize != new Size(width, height))
@@ -181,6 +287,14 @@ internal sealed class GamePreview : Control
             gpuSize = new Size(width, height);
             overlayDirty = true;
         }
+        return frameArrived;
+    }
+
+    internal void RequestPresent() { presentDirty = true; }
+
+    internal int PresentGpu(int width, int height)
+    {
+        bool frameArrived = RememberGpuFrame(width, height);
         if (gpuSize.IsEmpty || (!frameArrived && !overlayDirty && !presentDirty)) return 0;
         DoubleBuffered = false;
         Rectangle viewport = VideoBounds();
@@ -197,6 +311,7 @@ internal sealed class GamePreview : Control
                     graphics.DrawImageUnscaled(bezel, 0, 0);
                     graphics.Restore(clip);
                     PaintCaptions(graphics, viewport);
+                    PaintReadingRange(graphics, viewport);
                 }
                 if (!Gpu.SetOverlay(bitmap)) return -1;
             }
@@ -235,6 +350,7 @@ internal sealed class GamePreview : Control
             e.Graphics.DrawImage(Frame, viewport, 0, 0, Frame.Width, Frame.Height, GraphicsUnit.Pixel, sampling);
         }
         PaintCaptions(e.Graphics, viewport);
+        PaintReadingRange(e.Graphics, viewport);
     }
 
     private void PaintCaptions(Graphics graphics, Rectangle viewport)
@@ -281,13 +397,6 @@ internal sealed class GamePreview : Control
             }
         }
         graphics.Restore(videoClip);
-    }
-
-    protected override void OnMouseDown(MouseEventArgs e)
-    {
-        base.OnMouseDown(e);
-        if (placements.Exists(caption => caption.Bounds.Contains(e.Location) && caption.TextHeight > caption.Body.Height))
-            Focus();
     }
 
     protected override void OnMouseWheel(MouseEventArgs e)
@@ -498,7 +607,17 @@ internal sealed class Studio : AspectRatioWindow
     private readonly Label hardwareStatus = new Label();
     private readonly Panel previewHost = new Panel();
     private readonly SetupStatusPanel setupPanel = new SetupStatusPanel();
+    private readonly SetupIntroPanel setupIntro = new SetupIntroPanel();
+    private bool setupApproved;
+    private readonly StartupPanel startupPanel = new StartupPanel();
     private readonly TranslationDrawer drawer = new TranslationDrawer();
+    private readonly TranslationDrawer textView = new TranslationDrawer { Dock = DockStyle.Fill };
+    private readonly CaptureTab captureTab = new CaptureTab("キャプチャー");
+    private readonly CaptureTab textTab = new CaptureTab("訳文のみ");
+    private readonly Button selectRange = ToolButton("範囲指定", 70);
+    private readonly Button resetRange = ToolButton("全画面に戻す", 88);
+    private readonly Dictionary<string, CaptionBounds> readingRanges =
+        new Dictionary<string, CaptionBounds>(StringComparer.OrdinalIgnoreCase);
     private readonly DrawerLockButton drawerLock = new DrawerLockButton();
     private readonly DrawerToggleButton drawerToggle = new DrawerToggleButton();
     private readonly TranslationBadge translationBadge = new TranslationBadge();
@@ -506,7 +625,7 @@ internal sealed class Studio : AspectRatioWindow
     private readonly Button displayPanel = ToolButton("パネル", 43);
     private static readonly Caption[] EmptyCaptions = new Caption[0];
     private Caption[] confirmedCaptions = EmptyCaptions;
-    private bool panelMode, drawerOpen, translationBusy;
+    private bool panelMode, drawerOpen, translationBusy, translationOnly;
     private readonly HardwareMeter hardware = new HardwareMeter();
     private string translationModel = "auto";
     private DateTime nextHardwareStatus;
@@ -557,6 +676,7 @@ internal sealed class Studio : AspectRatioWindow
     internal Studio()
     {
         Text = "ゲーム翻訳";
+        Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Canvas;
         ForeColor = Ink;
@@ -618,9 +738,10 @@ internal sealed class Studio : AspectRatioWindow
             }
         };
 
-        var main = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Margin = Padding.Empty };
+        var main = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Margin = Padding.Empty };
         main.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
         main.RowStyles.Add(new RowStyle(SizeType.Absolute, 31));
+        main.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
         main.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         main.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
         root.Controls.Add(main, 1, 0);
@@ -760,6 +881,37 @@ internal sealed class Studio : AspectRatioWindow
         tips.SetToolTip(displayPanel, "確定した訳を右側のパネルに表示します。");
         displayGroup.Controls.Add(displayOverlay);
         displayGroup.Controls.Add(displayPanel);
+        var tabs = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = true, Margin = Padding.Empty,
+            Padding = new Padding(4, 0, 0, 0), BackColor = Canvas };
+        tabs.AccessibleName = "キャプチャーの表示方法";
+        captureTab.Click += delegate { SetCaptureView(false); };
+        textTab.Click += delegate { SetCaptureView(true); };
+        tabs.Controls.Add(captureTab);
+        tabs.Controls.Add(textTab);
+        selectRange.Margin = new Padding(10, 3, 3, 0);
+        resetRange.Margin = new Padding(0, 3, 0, 0);
+        selectRange.Click += delegate {
+            preview.SelectRange(!preview.SelectingRange);
+            UpdateRangeActions();
+        };
+        resetRange.Click += delegate { ApplyReadingRange(null); };
+        preview.RangeSelected += ApplyReadingRange;
+        tips.SetToolTip(selectRange, "映像の上をドラッグして、翻訳する範囲を選びます。Esc でキャンセル。");
+        tips.SetToolTip(resetRange, "指定を解除して、ゲーム画面全体を読み取ります。");
+        tabs.Controls.Add(selectRange);
+        tabs.Controls.Add(resetRange);
+        tabs.SizeChanged += delegate {
+            int available = tabs.ClientSize.Width - tabs.Padding.Horizontal;
+            bool compact = available < 387;
+            int half = Math.Max(1, available / 2 - 3);
+            captureTab.Width = textTab.Width = Math.Min(105, half);
+            selectRange.Width = Math.Min(70, half);
+            resetRange.Width = Math.Min(88, half);
+            selectRange.Margin = new Padding(compact ? 0 : 10, 3, 3, 0);
+            tabs.SetFlowBreak(textTab, compact);
+            main.RowStyles[2].Height = compact ? 51 : 26;
+        };
+        main.Controls.Add(tabs, 0, 2);
         preview.Margin = Padding.Empty;
         previewHost.Dock = DockStyle.Fill;
         previewHost.Margin = Padding.Empty;
@@ -768,11 +920,17 @@ internal sealed class Studio : AspectRatioWindow
         drawer.BringToFront();
         previewHost.Controls.Add(translationBadge);
         translationBadge.BringToFront();
+        previewHost.Controls.Add(textView);
+        textView.BringToFront();
         previewHost.Controls.Add(setupPanel);
         setupPanel.BringToFront();
+        previewHost.Controls.Add(startupPanel);
+        previewHost.Controls.Add(setupIntro);
+        setupIntro.BeginRequested += delegate { setupApproved = true; StartOrSetup(); };
         setupPanel.RetryRequested += delegate { StartOrSetup(); };
         previewHost.SizeChanged += delegate { UpdateDrawer(); };
-        main.Controls.Add(previewHost, 0, 2);
+        main.Controls.Add(previewHost, 0, 3);
+        UpdateCaptureTabs();
         status.Dock = DockStyle.Fill;
         status.ForeColor = Color.FromArgb(125, 189, 135);
         status.Font = new Font("Yu Gothic UI", 11, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -797,11 +955,12 @@ internal sealed class Studio : AspectRatioWindow
         footerStatus.Controls.Add(captureStatus, 1, 0);
         footerStatus.Controls.Add(status, 2, 0);
         footerStatus.Controls.Add(hardwareStatus, 3, 0);
-        main.Controls.Add(footerStatus, 0, 3);
+        main.Controls.Add(footerStatus, 0, 4);
         main.SizeChanged += delegate {
             hardwareStatus.Visible = main.ClientSize.Width >= 475;
             main.RowStyles[1].Height = main.ClientSize.Width < items.PreferredSize.Width + tools.Padding.Horizontal ? 46 : 31;
         };
+        LoadReadingRanges();
         LoadGames();
         games.SelectedIndexChanged += delegate {
             if (games.SelectedItem == AddRow)
@@ -1069,6 +1228,78 @@ internal sealed class Studio : AspectRatioWindow
     {
         string game = games.SelectedItem as string;
         active.Text = DisplayName(game) ?? "ゲームをえらぶ";
+        preview.SetReadingRange(CurrentReadingRange());
+        UpdateRangeActions();
+    }
+
+    private string ReadingRangesPath
+    {
+        get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "translation-regions.json"); }
+    }
+
+    private void LoadReadingRanges()
+    {
+        try
+        {
+            if (!File.Exists(ReadingRangesPath)) return;
+            var ranges = new JavaScriptSerializer().Deserialize<Dictionary<string, CaptionBounds>>(
+                File.ReadAllText(ReadingRangesPath));
+            if (ranges == null) return;
+            foreach (var item in ranges)
+            {
+                CaptionBounds range = item.Value;
+                if (range != null && range.x >= 0 && range.y >= 0 && range.w > 0 && range.h > 0
+                    && range.x + range.w <= 1.00001f && range.y + range.h <= 1.00001f)
+                    readingRanges[item.Key] = range;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (ArgumentException) { }
+        catch (InvalidOperationException) { }
+    }
+
+    private CaptionBounds CurrentReadingRange()
+    {
+        CaptionBounds range;
+        return selectedGame != null && readingRanges.TryGetValue(selectedGame, out range) ? range : null;
+    }
+
+    private void ApplyReadingRange(CaptionBounds range)
+    {
+        preview.SelectRange(false);
+        if (selectedGame == null || target == IntPtr.Zero) return;
+        if (range == null) readingRanges.Remove(selectedGame);
+        else readingRanges[selectedGame] = range;
+        try { File.WriteAllText(ReadingRangesPath, new JavaScriptSerializer().Serialize(readingRanges)); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        preview.SetReadingRange(range);
+        UpdateRangeActions();
+        reading = translationBusy = false;
+        confirmedCaptions = EmptyCaptions;
+        ApplyCaptionDestination();
+        revision++;
+        SendCapture(target, true);
+    }
+
+    private void UpdateRangeActions()
+    {
+        bool canSelect = !translationOnly && target != IntPtr.Zero && preview.HasFrame;
+        if (selectRange.Enabled != canSelect) selectRange.Enabled = canSelect;
+        bool hasRange = canSelect && CurrentReadingRange() != null;
+        if (resetRange.Enabled != hasRange) resetRange.Enabled = hasRange;
+        bool highlighted = preview.SelectingRange || hasRange;
+        selectRange.BackColor = highlighted ? Accent : ControlColor;
+        selectRange.ForeColor = highlighted ? Canvas : Ink;
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData != Keys.Escape || !preview.SelectingRange) return base.ProcessCmdKey(ref msg, keyData);
+        preview.SelectRange(false);
+        UpdateRangeActions();
+        return true;
     }
 
     private void RefreshSettings()
@@ -1118,12 +1349,22 @@ internal sealed class Studio : AspectRatioWindow
         string python = ReadyPython();
         if (python != null)
         {
+            setupIntro.Hide();
             setupPanel.Hide();
+            startupPanel.Play();
             SetWaiting(selectedGame == null ? "左の「＋」からゲームを追加してください" : "ゲームをまっています");
             StartWorker(python);
             return;
         }
 
+        if (!setupApproved && !File.Exists(Path.Combine(data, ".venv", "Scripts", "python.exe")))
+        {
+            setupIntro.Show();
+            setupIntro.BringToFront();
+            status.Text = "初回起動";
+            return;
+        }
+        setupIntro.Hide();
         setupPanel.ShowProgress(0, "アプリを動かすための準備を始めています。");
         setupPanel.BringToFront();
         status.Text = "初回セットアップ";
@@ -1273,6 +1514,7 @@ internal sealed class Studio : AspectRatioWindow
                 capture_fps = captureFps, translation_model = translationModel,
                 gpu_capture = gpu != null && gpu.Active,
                 skip_chars = (int)shortText.SelectedItem,
+                region = CurrentReadingRange(),
             }));
             worker.StandardInput.Flush();
         }
@@ -1303,6 +1545,8 @@ internal sealed class Studio : AspectRatioWindow
         translationBusy = false;
         ApplyCaptionDestination();
         preview.SetFrame(null);
+        preview.SelectRange(false);
+        UpdateRangeActions();
         UpdateDrawer();
         if (gpu != null && hwnd != IntPtr.Zero) gpu.Open(hwnd, preview.Handle);
         lastFrame = DateTime.UtcNow;
@@ -1385,6 +1629,7 @@ internal sealed class Studio : AspectRatioWindow
     {
         UpdateGameActions();
         if (target != IntPtr.Zero && !TargetExists()) CaptureEnded();
+        UpdateRangeActions();
         UpdateDrawer();
         if (DateTime.UtcNow >= nextHardwareStatus)
         {
@@ -1448,7 +1693,7 @@ internal sealed class Studio : AspectRatioWindow
                 if (!ReadPreview(frame)) return;
                 sourceFps = frame.capture_fps;
                 captureBackend = frame.capture_backend;
-                frameCounter++;
+                if (!translationOnly) frameCounter++;
                 if (!haveFrame && confirmedCaptions.Length == 0)
                     status.Text = "ゲームをうつしています";
                 haveFrame = true;
@@ -1480,10 +1725,13 @@ internal sealed class Studio : AspectRatioWindow
 
     private void ApplyCaptionDestination()
     {
-        preview.Captions = translationBusy || panelMode ? EmptyCaptions : confirmedCaptions;
-        bool showInPanel = panelMode && !translationBusy;
+        preview.Captions = translationBusy || panelMode || translationOnly ? EmptyCaptions : confirmedCaptions;
+        bool showInPanel = panelMode && !translationBusy && !translationOnly;
         drawer.UpdateContent(showInPanel ? confirmedCaptions : EmptyCaptions,
             translationBusy ? String.Empty : panelMode ? "訳文を待っています" : "訳文をパネルで読むには「パネル」を選んでください");
+        if (translationOnly)
+            textView.UpdateContent(translationBusy ? EmptyCaptions : confirmedCaptions,
+                translationBusy ? "翻訳中…" : "訳文を待っています");
     }
 
     private void UpdateGpu(DateTime now)
@@ -1508,13 +1756,20 @@ internal sealed class Studio : AspectRatioWindow
                 lastFrame = now;
                 captureBackend = "WGC / GPU";
             }
-            int presented = preview.PresentGpu(status > 0 ? width : 0, status > 0 ? height : 0);
-            if (presented < 0)
+            if (translationOnly)
             {
-                SwitchToCpu();
-                return;
+                if (status > 0) preview.RememberGpuFrame(width, height);
             }
-            if (presented > 0) frameCounter++;
+            else
+            {
+                int presented = preview.PresentGpu(status > 0 ? width : 0, status > 0 ? height : 0);
+                if (presented < 0)
+                {
+                    SwitchToCpu();
+                    return;
+                }
+                if (presented > 0) frameCounter++;
+            }
         }
         // An idle game may stop producing new frames while its last image remains valid.
         if (!haveFrame && time - gpuOpened > 2)
@@ -1530,6 +1785,8 @@ internal sealed class Studio : AspectRatioWindow
         if (!TargetExists()) { CaptureEnded(); return; }
         gpu.Dispose();
         preview.SetFrame(null);
+        preview.SelectRange(false);
+        UpdateRangeActions();
         haveFrame = false;
         revision++;
         confirmedCaptions = EmptyCaptions;
@@ -1553,6 +1810,7 @@ internal sealed class Studio : AspectRatioWindow
                 string[] saved = File.ReadAllLines(DrawerPreferencePath);
                 drawerLock.Pinned = saved.Length > 0 && saved[0].Trim() == "pinned";
                 panelMode = saved.Length > 1 && saved[1].Trim() == "panel";
+                translationOnly = saved.Length > 2 && saved[2].Trim() == "text";
             }
         }
         catch (IOException) { }
@@ -1588,16 +1846,41 @@ internal sealed class Studio : AspectRatioWindow
     private void SaveDrawerPreference()
     {
         try { File.WriteAllLines(DrawerPreferencePath, new[] {
-            drawerLock.Pinned ? "pinned" : "auto", panelMode ? "panel" : "overlay"
+            drawerLock.Pinned ? "pinned" : "auto", panelMode ? "panel" : "overlay",
+            translationOnly ? "text" : "capture"
         }); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
 
+    private void SetCaptureView(bool textOnly)
+    {
+        if (translationOnly == textOnly) return;
+        translationOnly = textOnly;
+        if (textOnly) preview.SelectRange(false);
+        UpdateCaptureTabs();
+        ApplyCaptionDestination();
+        UpdateDrawerButtons();
+        UpdateDrawer();
+        if (!textOnly) preview.RequestPresent();
+        SaveDrawerPreference();
+    }
+
+    private void UpdateCaptureTabs()
+    {
+        captureTab.SetSelected(!translationOnly);
+        textTab.SetSelected(translationOnly);
+        preview.Visible = !translationOnly;
+        textView.Visible = translationOnly;
+        UpdateRangeActions();
+    }
+
     private void UpdateDrawerButtons()
     {
         drawerToggle.Open = drawerOpen || drawerLock.Pinned;
-        drawerToggle.Enabled = !drawerLock.Pinned;
+        drawerToggle.Enabled = !translationOnly && !drawerLock.Pinned;
+        drawerLock.Enabled = !translationOnly;
+        displayOverlay.Enabled = displayPanel.Enabled = !translationOnly;
         displayOverlay.BackColor = panelMode ? Canvas : Accent;
         displayOverlay.ForeColor = panelMode ? Ink : Canvas;
         displayPanel.BackColor = panelMode ? Accent : Canvas;
@@ -1611,15 +1894,15 @@ internal sealed class Studio : AspectRatioWindow
     private void UpdateDrawer()
     {
         double time = captureClock.Elapsed.TotalSeconds;
-        bool open = drawerOpen || drawerLock.Pinned;
+        bool open = !translationOnly && (drawerOpen || drawerLock.Pinned);
         Size area = previewHost.ClientSize;
         drawer.Advance(area, open, time);
         // Keep the GPU swap chain outside the drawer without resizing it on each animation frame.
-        int reserved = open || drawer.Visible ? TranslationDrawer.WidthFor(area.Width) : 0;
+        int reserved = !translationOnly && (open || drawer.Visible) ? TranslationDrawer.WidthFor(area.Width) : 0;
         var viewportBounds = new Rectangle(0, 0, area.Width - reserved, area.Height);
         if (preview.Bounds != viewportBounds) preview.Bounds = viewportBounds;
         drawerTimer.Enabled = drawer.IsAnimating(open);
-        translationBadge.Advance(preview.VideoBounds(), translationBusy && preview.HasFrame, time);
+        translationBadge.Advance(preview.VideoBounds(), !translationOnly && translationBusy && preview.HasFrame, time);
     }
 
     private void Fail(string error)
