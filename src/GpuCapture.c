@@ -24,7 +24,7 @@ typedef struct { IInspectableVtbl base;
 typedef struct { IInspectableVtbl base; HRESULT (WINAPI *start)(void *); } Session;
 typedef struct { IInspectableVtbl base; void *getCursor; HRESULT (WINAPI *cursor)(void *, boolean); } SessionCursor;
 typedef struct { IInspectableVtbl base; HRESULT (WINAPI *surface)(void *, void **);
-    void *time; HRESULT (WINAPI *size)(void *, Size *); } Frame;
+    HRESULT (WINAPI *time)(void *, INT64 *); HRESULT (WINAPI *size)(void *, Size *); } Frame;
 typedef struct { IUnknownVtbl base; HRESULT (WINAPI *texture)(void *, REFIID, void **); } DxgiAccess;
 typedef struct { IInspectableVtbl base; HRESULT (WINAPI *close)(void *); } Closable;
 
@@ -70,6 +70,7 @@ typedef struct {
     ID3D11SamplerState *sampler;
     ID3D11BlendState *blend;
     Image video, overlay, snapshot, scan, staging;
+    INT64 videoTime, snapshotTime;
     int reading;
 } Capture;
 
@@ -300,6 +301,8 @@ EXPORT int GpuPoll(Capture *c, int *width, int *height)
         CHECK(image_size(c, &c->video, box.right - box.left, box.bottom - box.top, D3D11_BIND_SHADER_RESOURCE, FALSE));
         ID3D11DeviceContext_CopySubresourceRegion(c->context, (ID3D11Resource *)c->video.texture, 0,
             0, 0, 0, (ID3D11Resource *)texture, 0, &box);
+        c->videoTime = 0;
+        VT(Frame, frame)->time(frame, &c->videoTime);
         *width = c->video.w;
         *height = c->video.h;
         result = 1;
@@ -385,6 +388,7 @@ EXPORT int GpuReadStart(Capture *c, int scan, int x, int y, int w, int h, int *d
         CHECK(image_size(c, &c->snapshot, c->video.w, c->video.h, D3D11_BIND_SHADER_RESOURCE, FALSE));
         ID3D11DeviceContext_CopyResource(c->context, (ID3D11Resource *)c->snapshot.texture,
             (ID3D11Resource *)c->video.texture);
+        c->snapshotTime = c->videoTime;
         int edge = max(c->video.w, c->video.h);
         w = edge <= 1280 ? c->video.w : max(1, (c->video.w * 1280 + edge / 2) / edge);
         h = edge <= 1280 ? c->video.h : max(1, (c->video.h * 1280 + edge / 2) / edge);
@@ -410,6 +414,11 @@ EXPORT int GpuReadStart(Capture *c, int scan, int x, int y, int w, int h, int *d
     return 1;
 done:
     return -1;
+}
+
+EXPORT INT64 GpuSnapshotTime(Capture *c)
+{
+    return c->snapshotTime;
 }
 
 EXPORT int GpuReadFinish(Capture *c, unsigned char *destination)

@@ -26,6 +26,18 @@ from LocalAi import LocalAi, literal_counts, literal_values
 
 
 output_lock = threading.Lock()
+
+
+def qpc_offset():
+    counter, frequency = ctypes.c_longlong(), ctypes.c_longlong()
+    ctypes.windll.kernel32.QueryPerformanceFrequency(ctypes.byref(frequency))
+    ctypes.windll.kernel32.QueryPerformanceCounter(ctypes.byref(counter))
+    return counter.value / frequency.value - perf_counter()
+
+
+QPC_OFFSET = qpc_offset()
+
+
 def send(kind, **payload):
     with output_lock:
         print(json.dumps(dict(kind=kind, **payload), ensure_ascii=True), flush=True)
@@ -601,8 +613,11 @@ class GpuOcr:
     def __init__(self, tag):
         self.shared = mmap.mmap(-1, OCR_MAPPING_SIZE, tagname=tag)
         self.request = 0
+        self.capture_time = 0
+        self.read_seconds = 0
 
     def read(self, active, settings, stopping, kind, region=(0, 0, 0, 0)):
+        started = perf_counter()
         self.request = self.request % 0x7FFFFFFF + 1
         struct.pack_into("<6i", self.shared, 4, settings[0], kind, *region)
         struct.pack_into("<i", self.shared, 0, self.request)
@@ -615,7 +630,11 @@ class GpuOcr:
                 if 64 + width * height * 4 > OCR_MAPPING_SIZE:
                     return None
                 pixels = numpy.ndarray((height, width, 4), dtype=numpy.uint8, buffer=self.shared, offset=64)
-                return source_w, source_h, cv2.cvtColor(pixels, cv2.COLOR_BGRA2BGR)
+                bgr = cv2.cvtColor(pixels, cv2.COLOR_BGRA2BGR)
+                if kind == 1:
+                    self.capture_time = struct.unpack_from("<q", self.shared, 56)[0] / 10000000
+                self.read_seconds += perf_counter() - started
+                return source_w, source_h, bgr
             if perf_counter() >= deadline:
                 return None
             stopping.wait(.004)
@@ -642,6 +661,12 @@ def normalized_region(value):
     if not all(map(math.isfinite, (x, y, w, h))) or not (0 <= x < 1 and 0 <= y < 1 and w > 0 and h > 0):
         return None
     return x, y, min(1., x + w), min(1., y + h)
+
+
+def normalized_regions(values):
+    if not isinstance(values, list):
+        values = [values]
+    return tuple(dict.fromkeys(region for region in map(normalized_region, values) if region is not None))
 
 
 def pixel_region(region, width, height):
@@ -817,13 +842,15 @@ def preview_loop(state, stopping, shared):
 
 
 class DisplayMessages:
-    HOLD_SECONDS = 1.2
+    HOLD_SECONDS = .18
     CONFIRM_SECONDS = .10
 
     def __init__(self):
         self.visible = []
         self.cache = OrderedDict()
         self.job = None
+        self.measurement_id = 0
+        self.confirm_after_cut = False
 
     @staticmethod
     def identity(text):
@@ -913,7 +940,7 @@ class DisplayMessages:
             complete = any(self.same_message(boxes[i]["raw"], identities[i], old) for i in nearby if i not in parts)
             original = old.get("visual")
             current = self.visual_sample(frame, panel)
-            if not complete and original is not None and current is not None and not self.same_pixels(original, current):
+            if not complete and original is not None and current is not None and not self.same_text_pixels(original, current):
                 continue
             replacement = any(len(identities[i]) >= max(30, len(old["identity"]) * .45)
                               for i in nearby if i not in parts)
@@ -935,7 +962,7 @@ class DisplayMessages:
         y1 = min(h, round((source["y"] + source["h"]) * h))
         if x1 - x0 < 4 or y1 - y0 < 3:
             return None
-        patch = cv2.resize(frame[y0:y1, x0:x1], (64, 24), interpolation=cv2.INTER_AREA)
+        patch = cv2.resize(frame[y0:y1, x0:x1], (128, 32), interpolation=cv2.INTER_AREA)
         return cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
 
     @staticmethod
@@ -944,6 +971,42 @@ class DisplayMessages:
             return False
         delta = cv2.absdiff(original, current)
         return delta.mean() <= 1.2 and numpy.mean(delta > 15) <= .012
+
+    @staticmethod
+    def same_text_pixels(original, current):
+        if original is None or current is None:
+            return False
+        if DisplayMessages.same_pixels(original, current):
+            return True
+        # Compare strong, signed stroke edges at the original text position.
+        original_edges = cv2.Laplacian(original, cv2.CV_32F)
+        strongest = numpy.abs(original_edges)
+        mask = (strongest >= max(22, float(strongest.max()) * .40)).astype(numpy.uint8)
+        if cv2.countNonZero(mask) < 24:
+            return False
+        bordered = cv2.copyMakeBorder(current, 1, 1, 1, 1, cv2.BORDER_REPLICATE)
+        current_edges = cv2.Laplacian(bordered, cv2.CV_32F)
+        scores = cv2.matchTemplate(current_edges, original_edges, cv2.TM_CCORR_NORMED, mask=mask)
+        return bool(numpy.any(numpy.isfinite(scores) & (scores >= .80)))
+
+    def discard_replaced(self, frame):
+        if not self.visible or frame is None:
+            return False
+        kept = []
+        for message in self.visible:
+            original = message.get("visual")
+            patch = self.visual_sample(frame, message["box"]) if original is not None else None
+            if patch is not None and not self.same_pixels(original, patch):
+                low, high, _, _ = cv2.minMaxLoc(patch)
+                before_low, before_high, _, _ = cv2.minMaxLoc(original)
+                if high - low <= 12 and before_high - before_low >= 32:
+                    continue
+            kept.append(message)
+        removed = len(kept) != len(self.visible)
+        if removed:
+            self.confirm_after_cut = True
+        self.visible = kept
+        return removed
 
     @staticmethod
     def source_bounds(box):
@@ -955,12 +1018,12 @@ class DisplayMessages:
         a, b = a.get("source") or a, b.get("source") or b
         return cls.inside_box(a, b) or cls.inside_box(b, a)
 
-    def observe(self, boxes, model, now, sampled=None, frame=None, minimum=0):
+    def observe(self, boxes, model, now, sampled=None, frame=None, minimum=0, timing=None):
         boxes = self.keep_complete_messages(boxes, frame)
         boxes = [box for box in boxes if text_length(box["raw"]) > minimum]
         unused = list(self.visible)
         visible = []
-        confirm_new = frame is not None and any(message["text"] for message in unused)
+        confirm_new = frame is not None and (self.confirm_after_cut or any(message["text"] for message in unused))
         for box in boxes:
             raw = box["raw"]
             identity = self.identity(raw)
@@ -974,7 +1037,7 @@ class DisplayMessages:
                 elif distance < .12 and self.same_message(raw, identity, old):
                     if old["text"] and old.get("visual") is not None and frame is not None:
                         current = self.visual_sample(frame, old["box"])
-                        if not self.same_pixels(old["visual"], current):
+                        if not self.same_text_pixels(old["visual"], current):
                             continue
                     candidates.append((1, distance, old))
             if candidates:
@@ -983,7 +1046,7 @@ class DisplayMessages:
                 message["seen"] += 1
                 if message["text"] is None and not message["requested"] and identity != message["identity"]:
                     message.update(identity=identity, raw=raw, literals=literals, seen=1, since=now,
-                                   sampled=sampled if sampled is not None else now)
+                                   sampled=sampled if sampled is not None else now, timing=timing)
                 old_box = message["box"]
                 if (old_box.get("anchored") and not box.get("anchored") and
                     old_box["x"] <= box["x"] < old_box["x"] + old_box["w"] and
@@ -995,7 +1058,7 @@ class DisplayMessages:
                     engine = "fast"
                 message = dict(identity=identity, literals=literals, raw=raw, model=engine, seen=1, since=now,
                                sampled=sampled if sampled is not None else now,
-                               text=None, requested=False, ai_ms=0, confirm=confirm_new)
+                               text=None, requested=False, ai_ms=0, confirm=confirm_new, timing=timing)
             if "visual" not in message or self.source_bounds(box) != self.source_bounds(message["box"]):
                 signature = self.visual_sample(frame, box)
                 if signature is not None:
@@ -1013,8 +1076,14 @@ class DisplayMessages:
             more_complete = any(self.is_fragment(message["raw"], message["identity"], other)
                                 and not self.inside_box(other["box"].get("source") or other["box"], old_source)
                                 for other in competing)
+            # An actual text replacement can stabilize across two OCR scans even
+            # if most letters are shared (for example, a changed objective count).
+            replacement = any(other["seen"] >= 2 and not self.same_message(other["raw"], other["identity"], message)
+                              for other in competing)
             if self.same_pixels(original, current) and not more_complete:
                 visible = [other for other in visible if not any(other is item for item in competing)]
+                message["expires"] = None
+            elif self.same_text_pixels(original, current) and not more_complete and not replacement:
                 message["expires"] = None
             elif message.get("expires") is None:
                 message["expires"] = now + self.HOLD_SECONDS
@@ -1022,10 +1091,21 @@ class DisplayMessages:
             visible.append(message)
         self.visible = visible
 
-    def finalize(self, message, text, ai_ms=0, finished=None):
+    def finalize(self, message, text, ai_ms=0, finished=None, cached=False):
+        finished = finished if finished is not None else perf_counter()
         message["text"] = text
+        if text:
+            self.confirm_after_cut = False
         message["ai_ms"] = ai_ms
-        message["elapsed"] = max(1, round(((finished if finished is not None else perf_counter()) - message["sampled"]) * 1000))
+        message["elapsed"] = max(1, round((finished - message["sampled"]) * 1000))
+        if text and message.get("timing"):
+            self.measurement_id += 1
+            capture, source, started, recognized, read_ms = message["timing"]
+            message["measurement"] = dict(id=self.measurement_id, source=source, captured=capture,
+                started=started + QPC_OFFSET, recognized=recognized + QPC_OFFSET,
+                translating=message.get("translation_started", finished) + QPC_OFFSET,
+                translated=finished + QPC_OFFSET, readback_ms=read_ms,
+                engine="cache" if cached else "ai" if ai_ms else "fast")
         if text and (ai_ms > 0 or message["model"] == "fast"):
             key = self.cache_key(message)
             self.cache[key] = (text, ai_ms > 0)
@@ -1043,10 +1123,14 @@ class DisplayMessages:
                 if result and finished <= key["since"] + self.wait_budget(key):
                     self.finalize(key, result, max(1, round((finished - key["since"]) * 1000)), finished)
                 else:
+                    key["translation_started"] = perf_counter()
                     self.finalize(key, translate([source])[0])
                 changed = True
-        waiting = [message for message in self.visible if message["text"] is None and (
-                   not message["confirm"] or message["seen"] >= 2 and now - message["since"] >= confirmation_delay)]
+        held_positions = [item["box"] for item in self.visible if item["missing"] and item["expires"] is None
+                          and item["text"]]
+        waiting = [message for message in self.visible if message["text"] is None
+                   and (not message["confirm"] or message["seen"] >= 2 and now - message["since"] >= confirmation_delay)
+                   and not any(self.same_position(message["box"], held) for held in held_positions)]
         for message in waiting:
             if message["requested"]:
                 continue
@@ -1058,14 +1142,18 @@ class DisplayMessages:
             cached = self.cache.get(key)
             if cached is not None:
                 self.cache.move_to_end(key)
-                self.finalize(message, cached[0], int(cached[1]), now)
+                self.finalize(message, cached[0], int(cached[1]), now, cached=True)
                 changed = True
         waiting = [message for message in waiting if message["text"] is None]
         fast = [message for message in waiting if message["model"] == "fast" or ai.failed
                 or now - message["since"] > self.wait_budget(message)]
         fast = fast[:12]
+        fast_cache = getattr(getattr(translate, "__self__", None), "cache", ())
+        cached_texts = {message["raw"] for message in fast if message["raw"] in fast_cache}
+        for message in fast:
+            message["translation_started"] = perf_counter()
         for message, text in zip(fast, translate([message["raw"] for message in fast]) if fast else []):
-            self.finalize(message, text)
+            self.finalize(message, text, cached=message["raw"] in cached_texts)
             changed = True
         if not ai.failed and self.job is None:
             candidate = next((message for message in waiting if message["text"] is None
@@ -1073,6 +1161,7 @@ class DisplayMessages:
                               and message["seen"] >= 2 and now - message["since"] >= confirmation_delay), None)
             if candidate is not None:
                 candidate["requested"] = True
+                candidate["translation_started"] = perf_counter()
                 self.job = candidate
                 ai.submit(candidate, [(candidate["raw"], candidate["background"])])
                 changed = True
@@ -1094,7 +1183,7 @@ class DisplayMessages:
             if message["text"] and (message["missing"] or not any(
                     self.same_position(item["box"], message["box"]) for item in held)):
                 box = {key: value for key, value in message["box"].items() if key != "raw"}
-                rows.append(dict(box, text=message["text"]))
+                rows.append(dict(box, text=message["text"], measurement=message.get("measurement")))
         return sorted(rows, key=lambda box: (box["y"], box["x"]))
 
 
@@ -1111,6 +1200,7 @@ def ocr_loop(state, stopping, translation, gpu):
     last_fine_check = 0
     source_started = 0
     needs_fine_scan = False
+    scoped_scans = {}
     while not stopping.wait(.004):
         active = state["capture"]
         settings = active.settings if active else None
@@ -1125,10 +1215,12 @@ def ocr_loop(state, stopping, translation, gpu):
             last_full_scan = last_fine_scan = 0
             source_started = perf_counter()
             needs_fine_scan = False
+            scoped_scans.clear()
         now = perf_counter()
         if active is None or active.closed or now < next_read:
             continue
-        revision, level, minimum, fps, model, reading_region = settings
+        revision, level, minimum, fps, model, reading_regions = settings
+        reading_region = reading_regions[0] if reading_regions else None
         gap = INTERVALS[level - 1]
         gpu_source = isinstance(active, GpuSource)
         if gpu_source:
@@ -1139,7 +1231,7 @@ def ocr_loop(state, stopping, translation, gpu):
                 continue
             if frame[0] == last_frame:
                 if previous_boxes is not None:
-                    state["scan"] = (active, settings, previous_boxes, last_frame, 0, frame[1])
+                    state["scan"] = (active, settings, previous_boxes, last_frame, 0, frame[1], None)
                 next_read = now + gap
                 continue
             last_frame, image = frame
@@ -1148,9 +1240,20 @@ def ocr_loop(state, stopping, translation, gpu):
         try:
             already_read = False
             if gpu_source:
+                gpu.read_seconds = 0
                 sample = gpu.read(active, settings, stopping, 1)
                 if sample is None:
                     continue
+            state["visual"] = (active, settings, sample[2] if gpu_source else image)
+            if len(reading_regions) > 1:
+                source = sample if gpu_source else (image.shape[1], image.shape[0], image)
+                boxes, updated = scan_reading_regions(active, settings, stopping, translation,
+                                                       gpu if gpu_source else None, source, scoped_scans, now)
+                already_read = not updated
+                signature = None
+                if gpu_source:
+                    detector = source[2]
+            elif gpu_source:
                 width, height, detector = sample
                 limit = pixel_region(reading_region, detector.shape[1], detector.shape[0]) if reading_region else None
                 if limit:
@@ -1172,7 +1275,7 @@ def ocr_loop(state, stopping, translation, gpu):
                                   if not refine and not limit else None)
                     if local_scan == (0, 0, 0, 0):
                         fingerprint = signature
-                        state["scan"] = (active, settings, previous_boxes or [], last_frame, 0, detector)
+                        state["scan"] = (active, settings, previous_boxes or [], last_frame, 0, detector, None)
                         continue
                     if now - last_full_scan >= 1.4:
                         local_scan = None
@@ -1218,19 +1321,111 @@ def ocr_loop(state, stopping, translation, gpu):
                 continue
             if already_read:
                 if previous_boxes is not None:
-                    state["scan"] = (active, settings, previous_boxes, last_frame, 0, detector if gpu_source else image)
+                    state["scan"] = (active, settings, previous_boxes, last_frame, 0, detector if gpu_source else image, None)
                 continue
             previous_boxes = boxes
             fingerprint = signature
-            ocr_ms = max(1, round((perf_counter() - started) * 1000))
-            state["scan"] = (active, settings, boxes, last_frame, ocr_ms, detector if gpu_source else image)
+            recognized = perf_counter()
+            ocr_ms = max(1, round((recognized - started) * 1000))
+            measured_from = gpu.capture_time if gpu_source else last_frame + QPC_OFFSET
+            if 0 < measured_from <= recognized + QPC_OFFSET:
+                source_name = "wgc" if gpu_source else "cpu"
+            else:
+                measured_from = started + QPC_OFFSET
+                source_name = "scan"
+            timing = (measured_from, source_name, started, recognized,
+                      round(gpu.read_seconds * 1000, 1) if gpu_source else 0)
+            state["scan"] = (active, settings, boxes, last_frame, ocr_ms, detector if gpu_source else image, timing)
         except Exception as exc:
             if active is state["capture"] and not active.closed and settings == active.settings:
                 send("warning", revision=revision, message=str(exc))
 
 
+def scan_reading_regions(active, settings, stopping, translation, gpu, source, scans, now):
+    revision, level, _, _, _, regions = settings
+    width, height, frame = source
+    planned = []
+    for region in regions:
+        if stopping.is_set() or active.closed or settings != active.settings:
+            break
+        limit = pixel_region(region, frame.shape[1], frame.shape[0])
+        x0, y0, x1, y1 = limit
+        crop = frame[y0:y1, x0:x1]
+        signature = width, height, crop.shape, hash(crop.tobytes())
+        saved = scans.get(region)
+        unchanged = saved is not None and signature == saved[0]
+        refine_at = saved[2] if saved else now + .55
+        refine = gpu is not None and saved is not None and now >= refine_at
+        if unchanged and not refine:
+            continue
+        lines = locate_screen(translation, frame, width, height, region=limit, quick=not refine) if gpu else None
+        native_region = text_region(lines, width, height, region) if lines else None
+        planned.append((region, signature, refine, refine_at, lines, native_region))
+
+    combined = None
+    crops = [entry[-1] for entry in planned if entry[-1] is not None]
+    union = shared_readback_box(crops)
+    if union is not None:
+        native = gpu.read(active, settings, stopping, 2, union)
+        if native is not None and native[:2] == (width, height):
+            combined = native[2]
+
+    updated = False
+    for region, signature, refine, refine_at, lines, native_region in planned:
+        if stopping.is_set() or active.closed or settings != active.settings:
+            break
+        boxes = []
+        if gpu is None:
+            boxes = translation.read(frame, 0, region, quick=level >= 9)
+        elif native_region is not None:
+            x, y, w, h = native_region
+            if combined is None:
+                native = gpu.read(active, settings, stopping, 2, native_region)
+                if native is None or native[:2] != (width, height):
+                    continue
+                pixels = native[2]
+            else:
+                dx, dy = x - union[0], y - union[1]
+                pixels = combined[dy:dy+h, dx:dx+w]
+            boxes = translation.recognize(pixels, lines, width, height, x, y)
+        saved = scans.get(region)
+        unchanged = saved is not None and signature == saved[0]
+        if not unchanged or boxes != saved[1]:
+            updated = True
+        next_refine = (float("inf") if unchanged else now + 2) if refine else refine_at
+        # A change after a precise pass schedules another precise pass for the new image.
+        if not unchanged and not math.isfinite(next_refine):
+            next_refine = now + .55
+        scans[region] = signature, boxes, next_refine
+    merged = []
+    identities = {}
+    for _, boxes, _ in scans.values():
+        for box in boxes:
+            identity = DisplayMessages.identity(box["raw"])
+            matches = identities.setdefault(identity, [])
+            if any(DisplayMessages.same_position(box, other) for other in matches):
+                continue
+            matches.append(box)
+            merged.append(box)
+    return sorted(merged, key=lambda box: (box["y"], box["x"])), updated
+
+
+def shared_readback_box(crops):
+    if len(crops) < 2:
+        return None
+    left = min(x for x, _, _, _ in crops)
+    top = min(y for _, y, _, _ in crops)
+    width = max(x + w for x, _, w, _ in crops) - left
+    height = max(y + h for _, y, _, h in crops) - top
+    # Keep distant regions separate rather than transferring a large area between them.
+    if width * height > 1.10 * sum(w * h for _, _, w, h in crops):
+        return None
+    return left, top, width, height
+
+
 def translation_loop(state, stopping, translation, ai):
     last_active = last_scan = last_region = None
+    last_visual = None
     stats = dict(skipped=0, ocr_ms=0, translate_ms=0, total_ms=0)
     books = DisplayMessages()
     failure_sent = False
@@ -1241,6 +1436,7 @@ def translation_loop(state, stopping, translation, ai):
         if active is not last_active or region != last_region:
             last_active, last_region = active, region
             books.visible = []
+            books.confirm_after_cut = False
             stats = dict(skipped=0, ocr_ms=0, translate_ms=0, total_ms=0)
         if active is None or active.closed:
             # Drain a running job even if the game was closed.
@@ -1257,18 +1453,24 @@ def translation_loop(state, stopping, translation, ai):
         updated = incoming is not None and incoming is not last_scan
         if updated:
             last_scan = incoming
-            scan_owner, scan_settings, boxes, sampled, ocr_ms, frame = incoming
+            scan_owner, scan_settings, boxes, sampled, ocr_ms, frame, timing = incoming
             updated = scan_owner is active and scan_settings == settings
             if updated:
                 eligible = [box for box in boxes if text_length(box["raw"]) > minimum]
                 if ocr_ms or any(not message["missing"] and message["seen"] < 2 for message in books.visible):
-                    books.observe(boxes, model, perf_counter(), sampled, frame, minimum)
+                    books.observe(boxes, model, perf_counter(), sampled, frame, minimum, timing)
                 if ocr_ms:
                     stats = dict(skipped=len(boxes) - len(eligible), ocr_ms=ocr_ms,
                                  translate_ms=0, total_ms=round((perf_counter() - sampled) * 1000))
                 else:
                     updated = False
         started = perf_counter()
+        visual = state.get("visual")
+        if visual is not None and (visual is not last_visual or updated):
+            last_visual = visual
+            owner, visual_settings, frame = visual
+            if owner is active and visual_settings == settings:
+                updated = books.discard_replaced(frame) or updated
         # Keep the two-sample check, but avoid a separate 100 ms wait at high reading rates.
         delay = .035 if region and level >= 9 else books.CONFIRM_SECONDS
         finalized = books.pump(ai, translation.translate, started, delay)
@@ -1327,7 +1529,8 @@ def main():
             model = command.get("translation_model", "auto")
             if model not in ("auto", "fast", "hymt2"):
                 model = "auto"
-            settings = (command["revision"], level, minimum, fps, model, normalized_region(command.get("region")))
+            regions = normalized_regions(command.get("regions", command.get("region")))
+            settings = (command["revision"], level, minimum, fps, model, regions)
             if command.get("settings_only"):
                 if active is not None and not active.closed:
                     active.settings = settings

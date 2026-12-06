@@ -25,15 +25,16 @@ internal sealed class GamePreview : Control
     private Size gpuSize;
     private bool overlayDirty, presentDirty;
     internal bool HasFrame { get { return Frame != null || Pixels != null || !gpuSize.IsEmpty; } }
-    private CaptionBounds readingRange;
+    private IList<CaptionBounds> readingRanges = new CaptionBounds[0];
     private Point? dragStart;
     private Point dragEnd;
     internal bool SelectingRange { get; private set; }
     internal event Action<CaptionBounds> RangeSelected;
+    internal event Action<int> RangeRemoved;
 
-    internal void SetReadingRange(CaptionBounds range)
+    internal void SetReadingRanges(IList<CaptionBounds> ranges)
     {
-        readingRange = range;
+        readingRanges = ranges;
         RedrawRange();
     }
 
@@ -88,10 +89,20 @@ internal sealed class GamePreview : Control
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        Rectangle video = VideoBounds();
+        if (SelectingRange && e.Button == MouseButtons.Right && RangeRemoved != null)
+        {
+            for (int i = readingRanges.Count - 1; i >= 0; i--)
+            {
+                if (!ToPixels(readingRanges[i], video).Contains(e.Location)) continue;
+                RangeRemoved(i);
+                break;
+            }
+            return;
+        }
         if (!dragStart.HasValue || e.Button != MouseButtons.Left) return;
         OnMouseMove(e);
         Rectangle box = DragBounds();
-        Rectangle video = VideoBounds();
         dragStart = null;
         Capture = false;
         RedrawRange();
@@ -112,22 +123,19 @@ internal sealed class GamePreview : Control
     private void PaintReadingRange(Graphics graphics, Rectangle video)
     {
         if (!SelectingRange || !HasFrame) return;
-        Rectangle box = Rectangle.Empty;
-        if (dragStart.HasValue) box = DragBounds();
-        else if (readingRange != null)
-            box = ToPixels(readingRange, video);
-        if (!box.IsEmpty)
+        var boxes = new List<Rectangle>(readingRanges.Count + 1);
+        foreach (CaptionBounds range in readingRanges) boxes.Add(ToPixels(range, video));
+        if (dragStart.HasValue) boxes.Add(DragBounds());
+        using (var shade = new Region(video))
+        using (var dim = new SolidBrush(Color.FromArgb(94, 0, 0, 0)))
+        using (var stroke = new Pen(Phosphor))
         {
-            using (var shade = new Region(video))
-            using (var dim = new SolidBrush(Color.FromArgb(94, 0, 0, 0)))
-            using (var stroke = new Pen(Phosphor))
-            {
-                shade.Exclude(box);
-                graphics.FillRegion(dim, shade);
+            foreach (Rectangle box in boxes) shade.Exclude(box);
+            graphics.FillRegion(dim, shade);
+            foreach (Rectangle box in boxes)
                 graphics.DrawRectangle(stroke, box.X, box.Y, Math.Max(0, box.Width - 1), Math.Max(0, box.Height - 1));
-            }
         }
-        else TextRenderer.DrawText(graphics, "翻訳する範囲をドラッグ  ・  Esc でキャンセル", titleFont,
+        TextRenderer.DrawText(graphics, "ドラッグで追加  ・  右クリックで削除  ・  Esc で終了", titleFont,
             new Rectangle(video.Left + 6, video.Top + 6, video.Width - 12, 23), Phosphor,
             InstrumentSkin.Dark, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
@@ -150,6 +158,8 @@ internal sealed class GamePreview : Control
     private Caption[] layoutSource;
     private Rectangle layoutViewport;
     private readonly List<CaptionPlacement> placements = new List<CaptionPlacement>();
+    private bool measureNextPaint;
+    internal event Action<CaptionMeasurement> CaptionPainted;
     private readonly Font captionFont = new Font("Yu Gothic UI", 16, FontStyle.Bold, GraphicsUnit.Pixel);
     internal int OverflowCount { get; private set; }
 
@@ -163,11 +173,14 @@ internal sealed class GamePreview : Control
                 matches = captions[i].text == value[i].text && captions[i].x == value[i].x
                     && captions[i].y == value[i].y && captions[i].w == value[i].w && captions[i].h == value[i].h
                     && captions[i].anchored == value[i].anchored && captions[i].paper == value[i].paper
+                    && (captions[i].measurement == null ? 0 : captions[i].measurement.id)
+                        == (value[i].measurement == null ? 0 : value[i].measurement.id)
                     && captions[i].source_lines == value[i].source_lines && SameBounds(captions[i].stamp, value[i].stamp)
                     && SameBounds(captions[i].source, value[i].source);
             if (matches) return;
             overlayDirty = true;
             captions = value;
+            measureNextPaint = captions.Length > 0;
             if (captions.Length == 0)
             {
                 OverflowCount = 0;
@@ -184,6 +197,7 @@ internal sealed class GamePreview : Control
         internal float FontSize;
         internal bool Anchored;
         internal int? Paper;
+        internal CaptionMeasurement Measurement;
     }
     private static bool SameBounds(CaptionBounds a, CaptionBounds b)
     {
@@ -319,7 +333,11 @@ internal sealed class GamePreview : Control
         }
         int presented = Gpu.Present(viewport);
         presentDirty = presented == 0;
-        if (presented > 0) FrameSerial++;
+        if (presented > 0)
+        {
+            FrameSerial++;
+            ReportPaint(viewport);
+        }
         return presented;
     }
 
@@ -351,6 +369,15 @@ internal sealed class GamePreview : Control
         }
         PaintCaptions(e.Graphics, viewport);
         PaintReadingRange(e.Graphics, viewport);
+        ReportPaint(e.ClipRectangle);
+    }
+
+    private void ReportPaint(Rectangle drawn)
+    {
+        if (!measureNextPaint || CaptionPainted == null) return;
+        measureNextPaint = false;
+        foreach (CaptionPlacement item in placements)
+            if (item.Measurement != null && drawn.IntersectsWith(item.Body)) CaptionPainted(item.Measurement);
     }
 
     private void PaintCaptions(Graphics graphics, Rectangle viewport)
@@ -493,7 +520,8 @@ internal sealed class GamePreview : Control
             int scroll = old == null ? 0 : Math.Min(old.Scroll, Math.Max(0, textHeight - body.Height));
             if (textHeight > body.Height) OverflowCount++;
             placements.Add(new CaptionPlacement { Bounds = target, Stamp = stamp, Body = body, Mask = mask, Anchored = caption.anchored, Paper = caption.paper,
-                Text = caption.text, TextHeight = textHeight, FontSize = fontSize, Scroll = scroll });
+                Text = caption.text, TextHeight = textHeight, FontSize = fontSize, Scroll = scroll,
+                Measurement = caption.measurement });
         }
     }
 
@@ -541,6 +569,20 @@ public sealed class Caption : CaptionBounds
     public CaptionBounds stamp { get; set; }
     public CaptionBounds source { get; set; }
     public int source_lines { get; set; }
+    public CaptionMeasurement measurement { get; set; }
+}
+
+public sealed class CaptionMeasurement
+{
+    public int id { get; set; }
+    public string source { get; set; }
+    public string engine { get; set; }
+    public double captured { get; set; }
+    public double started { get; set; }
+    public double recognized { get; set; }
+    public double translating { get; set; }
+    public double translated { get; set; }
+    public double readback_ms { get; set; }
 }
 
 public sealed class WorkerMessage
@@ -616,8 +658,9 @@ internal sealed class Studio : AspectRatioWindow
     private readonly CaptureTab textTab = new CaptureTab("訳文のみ");
     private readonly Button selectRange = ToolButton("範囲指定", 70);
     private readonly Button resetRange = ToolButton("全画面に戻す", 88);
-    private readonly Dictionary<string, CaptionBounds> readingRanges =
-        new Dictionary<string, CaptionBounds>(StringComparer.OrdinalIgnoreCase);
+    private static readonly CaptionBounds[] NoReadingRanges = new CaptionBounds[0];
+    private readonly Dictionary<string, List<CaptionBounds>> readingRanges =
+        new Dictionary<string, List<CaptionBounds>>(StringComparer.OrdinalIgnoreCase);
     private readonly DrawerLockButton drawerLock = new DrawerLockButton();
     private readonly DrawerToggleButton drawerToggle = new DrawerToggleButton();
     private readonly TranslationBadge translationBadge = new TranslationBadge();
@@ -640,6 +683,9 @@ internal sealed class Studio : AspectRatioWindow
     private MemoryMappedViewAccessor gpuView;
     private GpuPreview gpu;
     private readonly Stopwatch captureClock = Stopwatch.StartNew();
+    private readonly Queue<int> recentMeasurements = new Queue<int>();
+    private readonly HashSet<int> measuredCaptions = new HashSet<int>();
+    private readonly Dictionary<string, Queue<int>> latencySamples = new Dictionary<string, Queue<int>>();
     private double nextPresent, gpuOpened;
     private int acquired;
     private MemoryMappedViewAccessor previewView;
@@ -894,10 +940,18 @@ internal sealed class Studio : AspectRatioWindow
             preview.SelectRange(!preview.SelectingRange);
             UpdateRangeActions();
         };
-        resetRange.Click += delegate { ApplyReadingRange(null); };
-        preview.RangeSelected += ApplyReadingRange;
-        tips.SetToolTip(selectRange, "映像の上をドラッグして、翻訳する範囲を選びます。Esc でキャンセル。");
-        tips.SetToolTip(resetRange, "指定を解除して、ゲーム画面全体を読み取ります。");
+        resetRange.Click += delegate { ApplyReadingRanges(new List<CaptionBounds>()); };
+        preview.RangeSelected += delegate(CaptionBounds range) {
+            var ranges = new List<CaptionBounds>(CurrentReadingRanges()) { range };
+            ApplyReadingRanges(ranges);
+        };
+        preview.RangeRemoved += delegate(int index) {
+            var ranges = new List<CaptionBounds>(CurrentReadingRanges());
+            ranges.RemoveAt(index);
+            ApplyReadingRanges(ranges);
+        };
+        tips.SetToolTip(selectRange, "ドラッグで範囲を追加し、右クリックで削除できます。完了または Esc で終了します。");
+        tips.SetToolTip(resetRange, "すべての指定を解除して、ゲーム画面全体を読み取ります。");
         tabs.Controls.Add(selectRange);
         tabs.Controls.Add(resetRange);
         tabs.SizeChanged += delegate {
@@ -922,6 +976,9 @@ internal sealed class Studio : AspectRatioWindow
         translationBadge.BringToFront();
         previewHost.Controls.Add(textView);
         textView.BringToFront();
+        preview.CaptionPainted += delegate(CaptionMeasurement measurement) { RecordCaptionPaint(measurement, "画面"); };
+        textView.CaptionPainted += delegate(CaptionMeasurement measurement) { RecordCaptionPaint(measurement, "訳文のみ"); };
+        drawer.CaptionPainted += delegate(CaptionMeasurement measurement) { RecordCaptionPaint(measurement, "パネル"); };
         previewHost.Controls.Add(setupPanel);
         setupPanel.BringToFront();
         previewHost.Controls.Add(startupPanel);
@@ -1228,7 +1285,7 @@ internal sealed class Studio : AspectRatioWindow
     {
         string game = games.SelectedItem as string;
         active.Text = DisplayName(game) ?? "ゲームをえらぶ";
-        preview.SetReadingRange(CurrentReadingRange());
+        preview.SetReadingRanges(CurrentReadingRanges());
         UpdateRangeActions();
     }
 
@@ -1242,15 +1299,22 @@ internal sealed class Studio : AspectRatioWindow
         try
         {
             if (!File.Exists(ReadingRangesPath)) return;
-            var ranges = new JavaScriptSerializer().Deserialize<Dictionary<string, CaptionBounds>>(
-                File.ReadAllText(ReadingRangesPath));
-            if (ranges == null) return;
-            foreach (var item in ranges)
+            var serializer = new JavaScriptSerializer();
+            var saved = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(ReadingRangesPath));
+            if (saved == null) return;
+            foreach (var item in saved)
             {
-                CaptionBounds range = item.Value;
-                if (range != null && range.x >= 0 && range.y >= 0 && range.w > 0 && range.h > 0
-                    && range.x + range.w <= 1.00001f && range.y + range.h <= 1.00001f)
-                    readingRanges[item.Key] = range;
+                var entries = item.Value as System.Collections.IList ?? new[] { item.Value };
+                var ranges = new List<CaptionBounds>();
+                foreach (object entry in entries)
+                {
+                    if (!(entry is Dictionary<string, object>)) continue;
+                    CaptionBounds range = serializer.ConvertToType<CaptionBounds>(entry);
+                    if (range.x >= 0 && range.y >= 0 && range.w > 0 && range.h > 0
+                        && range.x + range.w <= 1.00001f && range.y + range.h <= 1.00001f)
+                        ranges.Add(range);
+                }
+                if (ranges.Count != 0) readingRanges[item.Key] = ranges;
             }
         }
         catch (IOException) { }
@@ -1259,22 +1323,22 @@ internal sealed class Studio : AspectRatioWindow
         catch (InvalidOperationException) { }
     }
 
-    private CaptionBounds CurrentReadingRange()
+    private IList<CaptionBounds> CurrentReadingRanges()
     {
-        CaptionBounds range;
-        return selectedGame != null && readingRanges.TryGetValue(selectedGame, out range) ? range : null;
+        List<CaptionBounds> ranges;
+        if (selectedGame != null && readingRanges.TryGetValue(selectedGame, out ranges)) return ranges;
+        return NoReadingRanges;
     }
 
-    private void ApplyReadingRange(CaptionBounds range)
+    private void ApplyReadingRanges(List<CaptionBounds> ranges)
     {
-        preview.SelectRange(false);
         if (selectedGame == null || target == IntPtr.Zero) return;
-        if (range == null) readingRanges.Remove(selectedGame);
-        else readingRanges[selectedGame] = range;
+        if (ranges.Count == 0) readingRanges.Remove(selectedGame);
+        else readingRanges[selectedGame] = ranges;
         try { File.WriteAllText(ReadingRangesPath, new JavaScriptSerializer().Serialize(readingRanges)); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
-        preview.SetReadingRange(range);
+        preview.SetReadingRanges(ranges);
         UpdateRangeActions();
         reading = translationBusy = false;
         confirmedCaptions = EmptyCaptions;
@@ -1287,9 +1351,11 @@ internal sealed class Studio : AspectRatioWindow
     {
         bool canSelect = !translationOnly && target != IntPtr.Zero && preview.HasFrame;
         if (selectRange.Enabled != canSelect) selectRange.Enabled = canSelect;
-        bool hasRange = canSelect && CurrentReadingRange() != null;
+        bool hasRange = canSelect && CurrentReadingRanges().Count != 0;
         if (resetRange.Enabled != hasRange) resetRange.Enabled = hasRange;
         bool highlighted = preview.SelectingRange || hasRange;
+        string label = preview.SelectingRange ? "完了" : "範囲指定";
+        if (selectRange.Text != label) selectRange.Text = label;
         selectRange.BackColor = highlighted ? Accent : ControlColor;
         selectRange.ForeColor = highlighted ? Canvas : Ink;
     }
@@ -1504,6 +1570,8 @@ internal sealed class Studio : AspectRatioWindow
 
     private void SendCapture(IntPtr hwnd, bool settingsOnly)
     {
+        latencySamples.Clear();
+        tips.SetToolTip(status, null);
         if (!ready || failed) return;
         try
         {
@@ -1514,7 +1582,7 @@ internal sealed class Studio : AspectRatioWindow
                 capture_fps = captureFps, translation_model = translationModel,
                 gpu_capture = gpu != null && gpu.Active,
                 skip_chars = (int)shortText.SelectedItem,
-                region = CurrentReadingRange(),
+                regions = CurrentReadingRanges(),
             }));
             worker.StandardInput.Flush();
         }
@@ -1714,6 +1782,7 @@ internal sealed class Studio : AspectRatioWindow
         ApplyCaptionDestination();
         UpdateDrawer();
         if (translationBusy) return;
+        if (Array.Exists(confirmedCaptions, caption => caption.measurement != null)) return;
         status.Text = confirmedCaptions.Length == 0
             ? (message.skipped > 0 ? String.Format("翻訳制限で {0} 件スキップ", message.skipped) : "えいごをまっています")
             : String.Format("ぜんぶ {0} ms  ・  よみとり {1} ms  ・  ほんやく {2} ms",
@@ -1732,6 +1801,42 @@ internal sealed class Studio : AspectRatioWindow
         if (translationOnly)
             textView.UpdateContent(translationBusy ? EmptyCaptions : confirmedCaptions,
                 translationBusy ? "翻訳中…" : "訳文を待っています");
+    }
+
+    private static int Milliseconds(double seconds)
+    {
+        return (int)Math.Round(Math.Max(0, seconds) * 1000);
+    }
+
+    private void RecordCaptionPaint(CaptionMeasurement measurement, string view)
+    {
+        if (WindowState == FormWindowState.Minimized || setupIntro.Visible || startupPanel.Visible) return;
+        double now = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
+        if (measurement.captured <= 0 || measurement.translated > now || now - measurement.captured > 120
+            || !measuredCaptions.Add(measurement.id)) return;
+        recentMeasurements.Enqueue(measurement.id);
+        if (recentMeasurements.Count > 256) measuredCaptions.Remove(recentMeasurements.Dequeue());
+        string source = measurement.source == "wgc" ? "WGC取得" : measurement.source == "cpu" ? "CPU取得" : "読み取り開始";
+        string engine = measurement.engine == "cache" ? "再利用" : measurement.engine == "ai" ? "AI翻訳" : "高速翻訳";
+        string bucket = source + "・" + engine + "・" + view;
+        int total = Milliseconds(now - measurement.captured);
+        Queue<int> samples;
+        if (!latencySamples.TryGetValue(bucket, out samples))
+            latencySamples.Add(bucket, samples = new Queue<int>());
+        samples.Enqueue(total);
+        if (samples.Count > 120) samples.Dequeue();
+        int[] sorted = samples.ToArray();
+        Array.Sort(sorted);
+        status.Text = String.Format("{0} → 訳文描画 {1} ms  ・  {2}", source, total, engine);
+        double ocrBegan = Math.Max(measurement.captured, measurement.started);
+        tips.SetToolTip(status, String.Format(
+            "{0}\n開始待ち {1} ms　転送・OCR {2} ms（GPU読み戻し {3:0.#} ms）\n確定待ち {4} ms　翻訳 {5} ms　描画待ち {6} ms\n直近 {7} 件　中央値 {8:0.#} ms　95%点 {9} ms\nモニターの走査時間は含みません。",
+            bucket, Milliseconds(ocrBegan - measurement.captured), Milliseconds(measurement.recognized - ocrBegan),
+            measurement.readback_ms, Milliseconds(measurement.translating - measurement.recognized),
+            Milliseconds(measurement.translated - measurement.translating),
+            Milliseconds(now - measurement.translated), sorted.Length,
+            (sorted[(sorted.Length - 1) / 2] + sorted[sorted.Length / 2]) / 2.0,
+            sorted[(int)Math.Ceiling(sorted.Length * .95) - 1]));
     }
 
     private void UpdateGpu(DateTime now)

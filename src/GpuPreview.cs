@@ -20,6 +20,8 @@ internal sealed class GpuPreview : IDisposable
     [DllImport("GameTranslateCapture.dll")] private static extern int GpuReadStart(IntPtr capture, int scan,
         int x, int y, int width, int height, [Out] int[] sizes);
     [DllImport("GameTranslateCapture.dll")] private static extern int GpuReadFinish(IntPtr capture, IntPtr pixels);
+    [DllImport("GameTranslateCapture.dll")] private static extern long GpuSnapshotTime(IntPtr capture);
+    private bool hasSnapshotTime = true;
 
     internal GpuPreview(MemoryMappedViewAccessor exchange) { this.exchange = exchange; }
     internal bool Active { get { return capture != IntPtr.Zero; } }
@@ -77,7 +79,14 @@ internal sealed class GpuPreview : IDisposable
     {
         exchange.Write(36, result);
         if (result > 0)
+        {
             for (int index = 0; index < sizes.Length; index++) exchange.Write(40 + index * 4, sizes[index]);
+            long timestamp = 0;
+            if (hasSnapshotTime)
+                try { timestamp = GpuSnapshotTime(capture); }
+                catch (EntryPointNotFoundException) { hasSnapshotTime = false; }
+            exchange.Write(56, timestamp);
+        }
         System.Threading.Thread.MemoryBarrier();
         exchange.Write(32, requested);
         completed = requested;

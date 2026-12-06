@@ -6,10 +6,10 @@
 
 ## リリース
 
-最新テスト版は **v0.1.5** です。
+最新テスト版は **v0.1.9** です。
 
-- **[Windows版ZIPをダウンロード](https://github.com/Suigin-10000/GameTranslate/releases/download/v0.1.5/GameTranslate-GitHub-Windows-x64-v0.1.5.zip)**
-- [v0.1.5のリリースページ](https://github.com/Suigin-10000/GameTranslate/releases/tag/v0.1.5)で変更内容を確認
+- **[Windows版ZIPをダウンロード](https://github.com/Suigin-10000/GameTranslate/releases/download/v0.1.9/GameTranslate-GitHub-Windows-x64-v0.1.9.zip)**
+- [v0.1.9のリリースページ](https://github.com/Suigin-10000/GameTranslate/releases/tag/v0.1.9)で変更内容を確認
 - [過去のリリース一覧](https://github.com/Suigin-10000/GameTranslate/releases)
 
 ZIPを展開し、**`ゲーム翻訳.exe`** を起動します。初回は案内画面からセットアップを始めます。[画像付きの使い方](docs/USER-GUIDE.md)

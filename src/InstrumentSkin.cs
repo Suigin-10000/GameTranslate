@@ -621,8 +621,22 @@ internal sealed class StartupPanel : Panel
 
 internal sealed class TranslationDrawer : Panel
 {
+    private sealed class CaptionBody : RichTextBox
+    {
+        internal Action Painted;
+
+        protected override void WndProc(ref Message message)
+        {
+            base.WndProc(ref message);
+            if (message.Msg == 0x000F && Visible && Painted != null) Painted();
+        }
+    }
+
     private readonly Label heading = new Label();
-    private readonly RichTextBox body = new RichTextBox();
+    private readonly CaptionBody body = new CaptionBody();
+    private readonly System.Collections.Generic.List<Tuple<int, CaptionMeasurement>> paintMarkers =
+        new System.Collections.Generic.List<Tuple<int, CaptionMeasurement>>();
+    internal event Action<CaptionMeasurement> CaptionPainted;
     private Caption[] displayed;
     private string displayedEmpty;
     private string text = String.Empty;
@@ -651,6 +665,7 @@ internal sealed class TranslationDrawer : Panel
         body.Margin = new Padding(9, 3, 8, 6);
         body.AccessibleName = "画面の訳文";
         body.Text = "訳文を待っています";
+        body.Painted = ReportPaint;
         layout.Controls.Add(heading, 0, 0);
         layout.Controls.Add(body, 0, 1);
         Controls.Add(layout);
@@ -663,19 +678,40 @@ internal sealed class TranslationDrawer : Panel
         displayed = captions;
         displayedEmpty = emptyMessage;
         var entries = new System.Collections.Generic.List<string>();
+        paintMarkers.Clear();
+        int start = 0;
         foreach (Caption caption in captions)
         {
             if (String.IsNullOrWhiteSpace(caption.text)) continue;
             string lines = caption.text.Trim().Replace("\r\n", "\n").Replace('\r', '\n');
             lines = Regex.Replace(lines, @"\n(?:[^\S\n]*\n)+", "\n\n");
             entries.Add(lines.Replace("\n", Environment.NewLine));
+            if (caption.measurement != null) paintMarkers.Add(Tuple.Create(start, caption.measurement));
+            // Rich Edit counts each paragraph separator as one character.
+            start += lines.Length + 2;
         }
         EntryCount = entries.Count;
         heading.Text = EntryCount == 0 ? "訳文" : "訳文  " + EntryCount + "件";
         string next = EntryCount == 0 ? emptyMessage : String.Join(Environment.NewLine + Environment.NewLine, entries);
-        if (next == text) return;
+        if (next == text)
+        {
+            if (paintMarkers.Count != 0) body.Invalidate();
+            return;
+        }
         text = next;
         body.Text = next;
+    }
+
+    private void ReportPaint()
+    {
+        if (CaptionPainted == null || paintMarkers.Count == 0) return;
+        foreach (var marker in paintMarkers)
+        {
+            Point origin = body.GetPositionFromCharIndex(marker.Item1);
+            if (body.ClientRectangle.Contains(origin) &&
+                body.GetCharIndexFromPosition(origin) == marker.Item1)
+                CaptionPainted(marker.Item2);
+        }
     }
 
     internal static int WidthFor(int available)
